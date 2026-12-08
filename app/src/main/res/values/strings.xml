@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ChessOverlay 10m</string>
+    <string name="subtitle_training">Entraînement rapide 10 min • Stockfish UCI local</string>
+    <string name="section_permissions">1. Permissions &amp; Moteur</string>
+    <string name="btn_grant_overlay">Autoriser la superposition (Overlay)</string>
+    <string name="section_calibration">2. Calibration Plateau &amp; Entraînement</string>
+    <string name="switch_flipped_label">Plateau retourné (Noirs en bas)</string>
+    <string name="switch_arrows_always_label">Toujours afficher la flèche du meilleur coup</string>
+    <string name="btn_start_service">Démarrer Capture &amp; Overlay</string>
+    <string name="btn_stop_service">Arrêter l\'Overlay</string>
+    <string name="notif_channel_name">Analyse Échecs 10m en direct</string>
+    <string name="notif_title">ChessOverlay 10m actif</string>
+    <string name="notif_body">Suivi différentiel du plateau et moteur Stockfish UCI en cours</string>
+    <string name="notif_action_stop">Arrêter</string>
+</resources>
