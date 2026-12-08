@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_primary">#12161F</color>
+    <color name="bg_card">#1D2330</color>
+    <color name="accent_green">#38B000</color>
+    <color name="accent_amber">#FFB703</color>
+    <color name="accent_red">#E63946</color>
+    <color name="accent_blue">#4EA8DE</color>
+    <color name="text_primary">#F8F9FA</color>
+    <color name="text_secondary">#ADB5BD</color>
+    <color name="ic_launcher_bg">#1B263B</color>
+</resources>
