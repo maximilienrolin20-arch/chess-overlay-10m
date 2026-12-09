@@ -1,6 +1,7 @@
 package com.chessoverlay10m
 
 import com.chessoverlay10m.engine.EngineAnalysis
+import com.chessoverlay10m.engine.PvLine
 import com.chessoverlay10m.engine.UciEngineClient
 import com.chessoverlay10m.overlay.OverlayEvalTracker
 import com.chessoverlay10m.vision.BoardTracker
@@ -477,5 +478,282 @@ class ChessOverlayUnitTest {
         assertTrue(s2.blunderAlert)
         assertTrue(s2.showArrow)
         assertEquals("-1.70", s2.evalText)
+    }
+
+    @Test
+    fun testRule1AutomaticReevaluationOnEveryWhiteAndBlackMoveWithUci() {
+        val tempDir = Files.createTempDirectory("uci_per_move").toFile()
+        try {
+            val mockScript = File(tempDir, "mock_sf_moves.sh")
+            val recordedLog = File(tempDir, "uci_moves.log")
+            mockScript.writeText(
+                """#!/usr/bin/env bash
+                last_fen=""
+                while IFS= read -r cmd; do
+                  echo "${'$'}cmd" >> "${recordedLog.absolutePath}"
+                  case "${'$'}cmd" in
+                    uci)
+                      echo "id name MockStockfish"
+                      echo "uciok"
+                      ;;
+                    isready)
+                      echo "readyok"
+                      ;;
+                    position\ fen*)
+                      last_fen="${'$'}{cmd#position fen }"
+                      ;;
+                    go\ movetime*)
+                      if [[ "${'$'}last_fen" == *" b "* ]]; then
+                        echo "info depth 12 multipv 1 score cp -30 pv e7e5 g1f3"
+                        echo "info depth 12 multipv 2 score cp -40 pv c7c5 g1f3"
+                        echo "bestmove e7e5 ponder g1f3"
+                      else
+                        echo "info depth 12 multipv 1 score cp 42 pv g1f3 b8c6"
+                        echo "info depth 12 multipv 2 score cp 30 pv d2d4 d7d5"
+                        echo "bestmove g1f3 ponder b8c6"
+                      fi
+                      ;;
+                    quit)
+                      exit 0
+                      ;;
+                  esac
+                done
+                """.trimIndent()
+            )
+            mockScript.setExecutable(true, true)
+
+            val tracker = BoardTracker(
+                classifier = HeuristicPieceClassifier(),
+                squareDiffThreshold = 8.5f,
+                stabilityPolls = 2
+            )
+            val evalTracker = OverlayEvalTracker(blunderDropCp = 150, showArrowsAlways = true)
+
+            UciEngineClient(executableFile = mockScript).use { client ->
+                var pos = ChessPosition.startingPosition()
+                val f0 = renderSynthetic2dBoard(pos)
+                tracker.processBoardPixels(f0, 256, 256)
+                val s0 = tracker.processBoardPixels(f0, 256, 256)
+                assertTrue(s0.positionChanged)
+                assertTrue(s0.whiteToMove)
+
+                // 1. White plays e2e4 -> full FEN rebuilt with trait 'b', Stockfish queried (go movetime 200)
+                pos = pos.applyMove(pos.generateLegalMoves().first { it.toUci() == "e2e4" })
+                val f1 = renderSynthetic2dBoard(pos)
+                tracker.processBoardPixels(f1, 256, 256)
+                val s1 = tracker.processBoardPixels(f1, 256, 256)
+                assertTrue(s1.positionChanged)
+                assertFalse(s1.whiteToMove)
+                assertEquals("e2e4", s1.lastPlayedMoveUci)
+                assertEquals(pos.toFen(), s1.fen)
+
+                val a1 = client.analyze(s1.fen, movetimeMs = 200)
+                val ui1 = evalTracker.evaluate(s1.fen, a1, s1.detectedFlipped, true, playedMoveUci = s1.lastPlayedMoveUci)
+                assertEquals("e7e5", ui1.bestMoveUci)
+                assertEquals("+0.30", ui1.evalText)
+
+                // 2. Black plays e7e5 -> full FEN rebuilt with trait 'w', Stockfish queried (go movetime 200)
+                pos = pos.applyMove(pos.generateLegalMoves().first { it.toUci() == "e7e5" })
+                val f2 = renderSynthetic2dBoard(pos)
+                tracker.processBoardPixels(f2, 256, 256)
+                val s2 = tracker.processBoardPixels(f2, 256, 256)
+                assertTrue(s2.positionChanged)
+                assertTrue(s2.whiteToMove)
+                assertEquals("e7e5", s2.lastPlayedMoveUci)
+                assertEquals(pos.toFen(), s2.fen)
+
+                val a2 = client.analyze(s2.fen, movetimeMs = 200)
+                val ui2 = evalTracker.evaluate(s2.fen, a2, s2.detectedFlipped, true, playedMoveUci = s2.lastPlayedMoveUci)
+                assertEquals("g1f3", ui2.bestMoveUci)
+                assertEquals("+0.42", ui2.evalText)
+            }
+
+            val log = recordedLog.readText()
+            assertTrue(log.contains("position fen rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"))
+            assertTrue(log.contains("position fen rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2"))
+            assertEquals(2, Regex("go movetime 200").findAll(log).count())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testRule2Persistent64SquareMemoryPreservesUnmodifiedPiecesAcrossHighlights() {
+        val tracker = BoardTracker(
+            classifier = HeuristicPieceClassifier(),
+            squareDiffThreshold = 8.5f,
+            stabilityPolls = 2
+        )
+
+        fun renderWithHighlightsAndOverlayArrow(
+            position: ChessPosition,
+            highlightedSquares: Set<String>,
+            arrowSquare: String?
+        ): IntArray {
+            val base = renderSynthetic2dBoard(position, flipped = false)
+            val size = 256
+            val cell = size / 8
+            val yellowHighlightLight = (0xFF shl 24) or (246 shl 16) or (246 shl 8) or 112
+            val electricCyanOverlay = (0xFF shl 24) or (0 shl 16) or (229 shl 8) or 255
+
+            for (sq in highlightedSquares) {
+                val idx = ChessPosition.algebraicToIndex(sq)
+                val rank = idx / 8
+                val file = idx % 8
+                val row = 7 - rank
+                val col = file
+                val piece = position.pieceAt(idx)
+                for (py in 0 until cell) {
+                    val y = row * cell + py
+                    for (px in 0 until cell) {
+                        val x = col * cell + px
+                        val inSilhouette = px in 9..22 && py in 10..25
+                        if (piece == PieceLabel.EMPTY || !inSilhouette) {
+                            base[y * size + x] = yellowHighlightLight
+                        }
+                    }
+                }
+            }
+
+            // Simulate our own BoardArrowCanvasView electric-cyan stroke crossing an empty/occupied square
+            if (arrowSquare != null) {
+                val idx = ChessPosition.algebraicToIndex(arrowSquare)
+                val row = 7 - (idx / 8)
+                val col = idx % 8
+                for (d in 6..25) {
+                    base[(row * cell + d) * size + (col * cell + d)] = electricCyanOverlay
+                    base[(row * cell + d) * size + (col * cell + (d + 1).coerceAtMost(31))] = electricCyanOverlay
+                }
+            }
+            return base
+        }
+
+        var pos = ChessPosition.startingPosition()
+        val f0 = renderWithHighlightsAndOverlayArrow(pos, emptySet(), "e4")
+        tracker.processBoardPixels(f0, 256, 256)
+        tracker.processBoardPixels(f0, 256, 256)
+        assertEquals(64, tracker.squareMemorySnapshot().size)
+
+        val movesSequence = listOf("e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6")
+        for (uci in movesSequence) {
+            val fromSq = uci.substring(0, 2)
+            val toSq = uci.substring(2, 4)
+            pos = pos.applyMove(pos.generateLegalMoves().first { it.toUci() == uci })
+            val frame = renderWithHighlightsAndOverlayArrow(pos, setOf(fromSq, toSq), "d4")
+            tracker.processBoardPixels(frame, 256, 256)
+            val snap = tracker.processBoardPixels(frame, 256, 256)
+
+            assertTrue("Move $uci must be detected", snap.positionChanged)
+            assertEquals("Complete FEN must preserve all 64 squares after $uci", pos.toFen(), snap.fen)
+        }
+
+        // Verify persistent 64-square memory kept exact identities of untouched pieces
+        val mem = tracker.squareMemorySnapshot()
+        assertEquals(64, mem.size)
+        assertEquals(PieceLabel.WR, mem["a1"])
+        assertEquals(PieceLabel.WQ, mem["d1"])
+        assertEquals(PieceLabel.WK, mem["e1"])
+        assertEquals(PieceLabel.WR, mem["h1"])
+        assertEquals(PieceLabel.BR, mem["a8"])
+        assertEquals(PieceLabel.BQ, mem["d8"])
+        assertEquals(PieceLabel.BK, mem["e8"])
+        assertEquals(PieceLabel.BR, mem["h8"])
+        assertEquals(PieceLabel.WB, mem["c4"])
+        assertEquals(PieceLabel.BN, mem["f6"])
+        assertEquals(movesSequence, tracker.moveHistoryUci)
+    }
+
+    @Test
+    fun testRule3AntiRepetitionPrefersNextMultiPvAndSignalsWhenNoAlternative() {
+        // Verify MultiPV info line parser extracts both multipv 1 and multipv 2 moves
+        val pv2Parsed = UciEngineClient.parseMultiPvInfoLine(
+            "info depth 14 seldepth 18 multipv 2 score cp 24 nodes 31000 pv d2d4 d7d5"
+        )
+        assertNotNull(pv2Parsed)
+        assertEquals(2, pv2Parsed!!.multipv)
+        assertEquals("d2d4", pv2Parsed.move)
+        assertEquals("d7d5", pv2Parsed.ponder)
+        assertEquals(24, pv2Parsed.evalCp)
+
+        val evalTracker = OverlayEvalTracker(blunderDropCp = 150, showArrowsAlways = true)
+        var pos = ChessPosition.startingPosition()
+
+        // Step 0: Starting position
+        evalTracker.evaluate(
+            fen = pos.toFen(),
+            analysis = EngineAnalysis(
+                bestMove = "g1f3",
+                evalCp = 30,
+                depth = 12,
+                multiPvLines = listOf(
+                    PvLine(1, "g1f3", "b8c6", evalCp = 30, depth = 12),
+                    PvLine(2, "e2e4", "e7e5", evalCp = 28, depth = 12)
+                )
+            ),
+            flipped = false,
+            overlayEnabled = true
+        )
+
+        // Step 1: White plays 1. Nf3 (g1f3)
+        pos = pos.applyMove(pos.generateLegalMoves().first { it.toUci() == "g1f3" })
+        evalTracker.evaluate(
+            fen = pos.toFen(),
+            analysis = EngineAnalysis(
+                bestMove = "a7a6",
+                evalCp = -25,
+                depth = 12,
+                multiPvLines = listOf(PvLine(1, "a7a6", "e2e4", evalCp = -25, depth = 12))
+            ),
+            flipped = false,
+            overlayEnabled = true,
+            playedMoveUci = "g1f3"
+        )
+
+        // Step 2: Black plays 1... a6 (a7a6). Now on White's turn, suppose PV1 recommends
+        // immediate back-and-forth "f3g1" while MultiPV 2 offers "e2e4".
+        pos = pos.applyMove(pos.generateLegalMoves().first { it.toUci() == "a7a6" })
+        val antiBackAndForthState = evalTracker.evaluate(
+            fen = pos.toFen(),
+            analysis = EngineAnalysis(
+                bestMove = "f3g1",
+                evalCp = 20,
+                depth = 12,
+                multiPvLines = listOf(
+                    PvLine(1, "f3g1", "b8c6", evalCp = 20, depth = 12),
+                    PvLine(2, "e2e4", "e7e5", evalCp = 18, depth = 12)
+                )
+            ),
+            flipped = false,
+            overlayEnabled = true,
+            playedMoveUci = "a7a6"
+        )
+
+        assertEquals("e2e4", antiBackAndForthState.bestMoveUci)
+        assertTrue(antiBackAndForthState.antiRepetitionApplied)
+        assertEquals(2, antiBackAndForthState.selectedPvRank)
+        assertEquals("f3g1", antiBackAndForthState.avoidedMoveUci)
+        assertFalse(antiBackAndForthState.repetitionWarning)
+
+        // Step 3: Position loop test with NO MultiPV 2 alternative -> must signal repetitionWarning
+        evalTracker.reset()
+        var loopPos = ChessPosition.startingPosition()
+        evalTracker.evaluate(loopPos.toFen(), EngineAnalysis(bestMove = "g1f3", evalCp = 25, depth = 10), false, true)
+        loopPos = loopPos.applyMove(loopPos.generateLegalMoves().first { it.toUci() == "g1f3" })
+        evalTracker.evaluate(loopPos.toFen(), EngineAnalysis(bestMove = "g8f6", evalCp = -25, depth = 10), false, true, playedMoveUci = "g1f3")
+        loopPos = loopPos.applyMove(loopPos.generateLegalMoves().first { it.toUci() == "g8f6" })
+        evalTracker.evaluate(loopPos.toFen(), EngineAnalysis(bestMove = "d2d4", evalCp = 25, depth = 10), false, true, playedMoveUci = "g8f6")
+        loopPos = loopPos.applyMove(loopPos.generateLegalMoves().first { it.toUci() == "f3g1" })
+
+        // Black to move: f6g8 repeats the exact starting position (already in history), and no PV2 is supplied
+        val warningState = evalTracker.evaluate(
+            fen = loopPos.toFen(),
+            analysis = EngineAnalysis(bestMove = "f6g8", evalCp = 0, depth = 12),
+            flipped = false,
+            overlayEnabled = true,
+            playedMoveUci = "f3g1"
+        )
+        assertEquals("f6g8", warningState.bestMoveUci)
+        assertTrue(warningState.repetitionWarning)
+        assertFalse(warningState.antiRepetitionApplied)
     }
 }
