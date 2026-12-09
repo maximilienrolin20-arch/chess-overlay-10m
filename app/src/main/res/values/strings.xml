@@ -5,8 +5,12 @@
     <string name="section_permissions">1. Permissions &amp; Moteur</string>
     <string name="btn_grant_overlay">Autoriser la superposition (Overlay)</string>
     <string name="section_calibration">2. Calibration Plateau &amp; Entraînement</string>
-    <string name="switch_flipped_label">Plateau retourné (Noirs en bas)</string>
+    <string name="switch_flipped_label">Plateau retourné (Noirs en bas) – manuel</string>
+    <string name="switch_auto_detect_side_label">Détection automatique du camp (pièces du bas = vous)</string>
     <string name="switch_arrows_always_label">Toujours afficher la flèche du meilleur coup</string>
+    <string name="section_eval_bar">3. Barre d\'évaluation (eval_bar_bbox)</string>
+    <string name="switch_eval_bar_label">Lire la barre d\'évaluation à chaque coup (repli Stockfish)</string>
+    <string name="eval_bar_hint">Le cadre vert/orange affiché à l\'écran montre la zone lue. Vert = barre détectée, orange = repli Stockfish.</string>
     <string name="btn_start_service">Démarrer Capture &amp; Overlay</string>
     <string name="btn_stop_service">Arrêter l\'Overlay</string>
     <string name="notif_channel_name">Analyse Échecs 10m en direct</string>

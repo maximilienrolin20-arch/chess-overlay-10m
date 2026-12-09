@@ -94,12 +94,28 @@
                 android:textStyle="bold" />
 
             <com.google.android.material.materialswitch.MaterialSwitch
-                android:id="@+id/switchFlipped"
+                android:id="@+id/switchAutoDetectSide"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
+                android:text="@string/switch_auto_detect_side_label"
+                android:textColor="@color/text_primary" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchFlipped"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
                 android:text="@string/switch_flipped_label"
                 android:textColor="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/tvDetectedSide"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
 
             <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/switchShowArrowsAlways"
@@ -137,7 +153,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:max="20"
-                android:progress="0" />
+                android:progress="3" />
 
             <TextView
                 android:id="@+id/tvEloLabel"
@@ -168,6 +184,108 @@
                 android:layout_height="wrap_content"
                 android:max="250"
                 android:progress="100" />
+        </LinearLayout>
+
+        <!-- Evaluation Bar (eval_bar_bbox) Calibration Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@color/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/section_eval_bar"
+                android:textColor="@color/accent_blue"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/switchEvalBarEnabled"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/switch_eval_bar_label"
+                android:textColor="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/tvEvalBarBboxSpec"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvEvalBarLeftLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+
+            <SeekBar
+                android:id="@+id/seekEvalBarLeft"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="96"
+                android:progress="0" />
+
+            <TextView
+                android:id="@+id/tvEvalBarTopLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+
+            <SeekBar
+                android:id="@+id/seekEvalBarTop"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="85"
+                android:progress="22" />
+
+            <TextView
+                android:id="@+id/tvEvalBarWidthLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+
+            <SeekBar
+                android:id="@+id/seekEvalBarWidth"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="94"
+                android:progress="2" />
+
+            <TextView
+                android:id="@+id/tvEvalBarHeightLabel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:textColor="@color/text_secondary"
+                android:textSize="13sp" />
+
+            <SeekBar
+                android:id="@+id/seekEvalBarHeight"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="88"
+                android:progress="43" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/eval_bar_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- Service Start/Stop Controls -->

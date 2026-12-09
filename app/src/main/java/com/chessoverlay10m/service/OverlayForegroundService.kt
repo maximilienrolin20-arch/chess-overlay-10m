@@ -34,10 +34,15 @@ import com.chessoverlay10m.overlay.OverlayEvalTracker
 import com.chessoverlay10m.overlay.OverlayUiState
 import com.chessoverlay10m.overlay.OverlayWindowController
 import com.chessoverlay10m.ui.MainActivity
+import com.chessoverlay10m.ui.OverlayConfigSnapshot
 import com.chessoverlay10m.ui.OverlaySettings
 import com.chessoverlay10m.vision.BoardCalibration
 import com.chessoverlay10m.vision.BoardTracker
 import com.chessoverlay10m.vision.ChessPosition
+import com.chessoverlay10m.vision.EvalBarBbox
+import com.chessoverlay10m.vision.EvalBarReader
+import com.chessoverlay10m.vision.EvalBarReading
+import com.chessoverlay10m.vision.EvalSource
 import com.chessoverlay10m.vision.PieceClassifier
 import com.chessoverlay10m.vision.PieceClassifierFactory
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +75,7 @@ class OverlayForegroundService : Service() {
     private var uciClient: UciEngineClient? = null
     private var overlayController: OverlayWindowController? = null
     private val evalTracker = OverlayEvalTracker()
+    private val evalBarReader = EvalBarReader()
 
     private var captureLoopJob: Job? = null
     private var overlayEnabled: Boolean = true
@@ -201,7 +207,15 @@ class OverlayForegroundService : Service() {
             screenHeight = screenH,
             topPercent = cfg.boardTopPercent,
             sideMarginPercent = cfg.boardMarginPercent,
-            flipped = cfg.flipped
+            flipped = cfg.flipped,
+            autoDetectSide = cfg.autoDetectSide
+        )
+        val initialEvalBarBbox = cfg.resolveEvalBarBbox(screenW, screenH)
+        currentUiState = OverlayUiState(
+            overlayEnabled = overlayEnabled,
+            evalText = "+0.00",
+            flipped = cfg.flipped,
+            whiteToMove = true
         )
 
         val controller = OverlayWindowController(
@@ -228,7 +242,7 @@ class OverlayForegroundService : Service() {
                 resetTrackedGame()
             }
         )
-        controller.show(initialCalibration)
+        controller.show(initialCalibration, initialEvalBarBbox)
         controller.render(currentUiState)
         overlayController = controller
 
@@ -246,15 +260,26 @@ class OverlayForegroundService : Service() {
         serviceScope.launch(Dispatchers.IO) {
             runCatching { uciClient?.newGame() }
         }
+        val trackedFlipped = boardTracker?.isFlipped ?: overlaySettings.flipped
         currentUiState = OverlayUiState(
             overlayEnabled = overlayEnabled,
             evalText = "+0.00",
-            flipped = overlaySettings.flipped
+            flipped = trackedFlipped,
+            whiteToMove = true
         )
         overlayController?.render(currentUiState)
     }
 
+    /**
+     * Main per-poll pipeline:
+     * capture -> stability gate -> automatic camp detection -> per-square MAE diff -> FEN
+     * -> Stockfish `go movetime` relaunched on EVERY validated half-move -> overlay refresh,
+     * plus a real-time `eval_bar_bbox` reading on every poll (Stockfish fallback when hidden).
+     */
     private suspend fun runCapturePipelineLoop(screenW: Int, screenH: Int) {
+        var lastEvalBarBbox: EvalBarBbox? = null
+        var evalBarCalibrationApplied = false
+
         while (serviceScope.isActive) {
             val cfg = overlaySettings.snapshot()
             evalTracker.blunderDropCp = cfg.blunderDropCp
@@ -265,46 +290,23 @@ class OverlayForegroundService : Service() {
                 screenHeight = screenH,
                 topPercent = cfg.boardTopPercent,
                 sideMarginPercent = cfg.boardMarginPercent,
-                flipped = cfg.flipped
+                flipped = cfg.flipped,
+                autoDetectSide = cfg.autoDetectSide
             )
             overlayController?.updateBoardCalibration(calibration)
+
+            val evalBarBbox = cfg.resolveEvalBarBbox(screenW, screenH)
+            if (!evalBarCalibrationApplied || evalBarBbox != lastEvalBarBbox) {
+                overlayController?.updateEvalBarCalibration(evalBarBbox)
+                lastEvalBarBbox = evalBarBbox
+                evalBarCalibrationApplied = true
+            }
 
             if (overlayEnabled) {
                 val frameBitmap = acquireFrameBitmap()
                 if (frameBitmap != null) {
                     try {
-                        val tracker = boardTracker
-                        if (tracker != null) {
-                            val snapshot = withContext(Dispatchers.Default) {
-                                tracker.processFrame(frameBitmap, calibration)
-                            }
-                            if (snapshot.stableFrame &&
-                                (snapshot.positionChanged || snapshot.fen != lastAnalyzedFen)
-                            ) {
-                                val engine = uciClient
-                                val analysis = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        engine?.analyze(snapshot.fen, cfg.movetimeMs)
-                                    }.getOrNull()
-                                } ?: EngineAnalysis(
-                                    bestMove = null,
-                                    ponder = null,
-                                    evalCp = 0,
-                                    mateIn = null,
-                                    depth = 0
-                                )
-
-                                lastAnalyzedFen = snapshot.fen
-                                lastAnalysis = analysis
-                                currentUiState = evalTracker.evaluate(
-                                    fen = snapshot.fen,
-                                    analysis = analysis,
-                                    flipped = cfg.flipped,
-                                    overlayEnabled = overlayEnabled
-                                )
-                                overlayController?.render(currentUiState)
-                            }
-                        }
+                        processCapturedFrame(frameBitmap, calibration, evalBarBbox, cfg)
                     } finally {
                         frameBitmap.recycle()
                     }
@@ -312,6 +314,102 @@ class OverlayForegroundService : Service() {
             }
 
             delay(POLL_INTERVAL_MS)
+        }
+    }
+
+    private suspend fun processCapturedFrame(
+        frameBitmap: Bitmap,
+        calibration: BoardCalibration,
+        evalBarBbox: EvalBarBbox?,
+        cfg: OverlayConfigSnapshot
+    ) {
+        val tracker = boardTracker ?: return
+
+        val (snapshot, barReading) = withContext(Dispatchers.Default) {
+            val trackingSnapshot = tracker.processFrame(frameBitmap, calibration)
+            val reading = if (evalBarBbox != null) {
+                evalBarReader.readFromBitmap(frameBitmap, evalBarBbox)
+            } else {
+                EvalBarReading.NOT_DETECTED
+            }
+            trackingSnapshot to reading
+        }
+
+        // 1. Automatic camp detection: persist detected orientation (pieces at bottom = user)
+        if (cfg.autoDetectSide && snapshot.stableFrame &&
+            snapshot.detectedFlipped != overlaySettings.flipped
+        ) {
+            overlaySettings.flipped = snapshot.detectedFlipped
+        }
+
+        val needsAnalysis = snapshot.stableFrame &&
+            (snapshot.positionChanged || snapshot.fen != lastAnalyzedFen)
+
+        if (needsAnalysis) {
+            // 2. Every validated half-move: clear the previous best move immediately so it never
+            //    stays frozen, then relaunch a short Stockfish search (`go movetime 200`).
+            currentUiState = currentUiState.copy(
+                isRecalculating = true,
+                bestMoveUci = null,
+                showArrow = false,
+                blunderAlert = false,
+                flipped = snapshot.detectedFlipped,
+                whiteToMove = snapshot.whiteToMove
+            )
+            overlayController?.render(currentUiState)
+
+            val engine = uciClient
+            val analysis = withContext(Dispatchers.IO) {
+                runCatching {
+                    engine?.analyze(snapshot.fen, cfg.movetimeMs)
+                }.getOrNull()
+            } ?: EngineAnalysis(
+                bestMove = null,
+                ponder = null,
+                evalCp = null,
+                mateIn = null,
+                depth = 0
+            )
+
+            // A newer frame may have arrived while the engine was thinking; the next poll
+            // detects the new FEN (fen != lastAnalyzedFen) and relaunches the analysis.
+            lastAnalyzedFen = snapshot.fen
+            lastAnalysis = analysis
+
+            // 3. Evaluation bar reading on this move (Stockfish fallback if absent/hidden)
+            currentUiState = evalTracker.evaluate(
+                fen = snapshot.fen,
+                analysis = analysis,
+                flipped = snapshot.detectedFlipped,
+                overlayEnabled = overlayEnabled,
+                evalBarReading = barReading
+            )
+            overlayController?.render(currentUiState)
+            return
+        }
+
+        // 3b. No new move: keep the eval bar value updated in real time (bar animations settle
+        //     a few hundred ms after the move) without discarding the computed best move.
+        if (barReading.detected) {
+            if (currentUiState.evalSource != EvalSource.EVAL_BAR ||
+                currentUiState.evalBarWhitePercent != barReading.whitePercent
+            ) {
+                currentUiState = evalTracker.refreshWithLiveEvalBar(currentUiState, barReading)
+                overlayController?.render(currentUiState)
+            }
+        } else if (currentUiState.evalSource == EvalSource.EVAL_BAR) {
+            // Bar disappeared / got masked: fall back cleanly to the last Stockfish evaluation.
+            val latest = lastAnalysis
+            val fen = lastAnalyzedFen
+            currentUiState = if (latest != null && fen != null) {
+                evalTracker.fallbackToStockfish(currentUiState, fen, latest)
+            } else {
+                currentUiState.copy(
+                    evalSource = EvalSource.STOCKFISH,
+                    evalBarWhitePercent = null
+                )
+            }
+            overlayController?.render(currentUiState)
         }
     }
 

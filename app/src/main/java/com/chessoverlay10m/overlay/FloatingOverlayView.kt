@@ -20,6 +20,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.chessoverlay10m.engine.EngineAnalysis
 import com.chessoverlay10m.vision.BoardCalibration
+import com.chessoverlay10m.vision.EvalBarBbox
+import com.chessoverlay10m.vision.EvalBarReading
+import com.chessoverlay10m.vision.EvalSource
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -34,21 +37,25 @@ import kotlin.math.sin
 data class OverlayUiState(
     val overlayEnabled: Boolean = true,
     val evalText: String = "+0.00",
+    val evalSource: EvalSource = EvalSource.STOCKFISH,
+    val evalBarWhitePercent: Int? = null,
     val bestMoveUci: String? = null,
     val blunderAlert: Boolean = false,
     val dropCp: Int = 0,
     val showArrow: Boolean = false,
     val whiteToMove: Boolean = true,
     val depth: Int = 0,
-    val flipped: Boolean = false
+    val flipped: Boolean = false,
+    val isRecalculating: Boolean = false
 )
 
 /**
- * Stateless formatting and stateful centipawn drop tracker (>= blunderDropCp).
+ * Combines live evaluation bar readings (`eval_bar_bbox`, with automatic fallback to Stockfish)
+ * and fresh Stockfish `go movetime 200` best-move results, while tracking blunder drops.
  */
 class OverlayEvalTracker(
     var blunderDropCp: Int = DEFAULT_BLUNDER_DROP_CP,
-    var showArrowsAlways: Boolean = false
+    var showArrowsAlways: Boolean = true
 ) {
     private var previousPlayerScoreCp: Int? = null
 
@@ -60,18 +67,36 @@ class OverlayEvalTracker(
         fen: String,
         analysis: EngineAnalysis,
         flipped: Boolean,
-        overlayEnabled: Boolean
+        overlayEnabled: Boolean,
+        evalBarReading: EvalBarReading? = null
     ): OverlayUiState {
         val tokens = fen.trim().split(Regex("\\s+"))
         val whiteToMove = tokens.getOrNull(1) != "b"
         val playerIsWhite = !flipped
-        val sign = if (whiteToMove == playerIsWhite) 1 else -1
+        val uciSign = if (whiteToMove == playerIsWhite) 1 else -1
 
-        val playerCp = analysis.evalCp?.let { it * sign }
-        val playerMate = analysis.mateIn?.let { it * sign }
+        val sfPlayerCp = analysis.evalCp?.let { it * uciSign }
+        val sfPlayerMate = analysis.mateIn?.let { it * uciSign }
 
-        val formattedEval = formatEvaluation(playerCp, playerMate)
-        val effectiveCp = toUnifiedCentipawns(playerCp, playerMate)
+        val useEvalBar = evalBarReading != null && evalBarReading.detected
+        val activeSource: EvalSource
+        val formattedEval: String
+        val effectiveCp: Int?
+        val barWhitePct: Int?
+
+        if (useEvalBar && evalBarReading != null) {
+            activeSource = EvalSource.EVAL_BAR
+            val barPlayerCp = if (flipped) -evalBarReading.whiteEvalCp else evalBarReading.whiteEvalCp
+            formattedEval = sfPlayerMate?.let { formatEvaluation(null, it) }
+                ?: formatEvaluation(barPlayerCp, null)
+            effectiveCp = toUnifiedCentipawns(barPlayerCp, sfPlayerMate)
+            barWhitePct = evalBarReading.whitePercent
+        } else {
+            activeSource = EvalSource.STOCKFISH
+            formattedEval = formatEvaluation(sfPlayerCp, sfPlayerMate)
+            effectiveCp = toUnifiedCentipawns(sfPlayerCp, sfPlayerMate)
+            barWhitePct = null
+        }
 
         var isBlunder = false
         var computedDrop = 0
@@ -93,13 +118,58 @@ class OverlayEvalTracker(
         return OverlayUiState(
             overlayEnabled = overlayEnabled,
             evalText = formattedEval,
+            evalSource = activeSource,
+            evalBarWhitePercent = barWhitePct,
             bestMoveUci = analysis.bestMove,
             blunderAlert = overlayEnabled && isBlunder,
             dropCp = computedDrop,
             showArrow = shouldShowArrow,
             whiteToMove = whiteToMove,
             depth = analysis.depth,
-            flipped = flipped
+            flipped = flipped,
+            isRecalculating = false
+        )
+    }
+
+    /**
+     * Refresh the displayed evaluation in real time if the visual evaluation bar finishes
+     * animating right after a move, without losing the freshly calculated best move.
+     */
+    fun refreshWithLiveEvalBar(
+        current: OverlayUiState,
+        evalBarReading: EvalBarReading?
+    ): OverlayUiState {
+        if (evalBarReading == null || !evalBarReading.detected) {
+            return current
+        }
+        val barPlayerCp = if (current.flipped) -evalBarReading.whiteEvalCp else evalBarReading.whiteEvalCp
+        val keepMateText = current.evalText.startsWith("M") || current.evalText.startsWith("-M")
+        return current.copy(
+            evalText = if (keepMateText) current.evalText else formatEvaluation(barPlayerCp, null),
+            evalSource = EvalSource.EVAL_BAR,
+            evalBarWhitePercent = evalBarReading.whitePercent
+        )
+    }
+
+    /**
+     * Pure fallback to the latest Stockfish evaluation when the visual evaluation bar becomes
+     * hidden or occluded mid-poll, without mutating `previousPlayerScoreCp`.
+     */
+    fun fallbackToStockfish(
+        current: OverlayUiState,
+        fen: String,
+        analysis: EngineAnalysis
+    ): OverlayUiState {
+        val tokens = fen.trim().split(Regex("\\s+"))
+        val whiteToMove = tokens.getOrNull(1) != "b"
+        val playerIsWhite = !current.flipped
+        val uciSign = if (whiteToMove == playerIsWhite) 1 else -1
+        val sfPlayerCp = analysis.evalCp?.let { it * uciSign }
+        val sfPlayerMate = analysis.mateIn?.let { it * uciSign }
+        return current.copy(
+            evalText = formatEvaluation(sfPlayerCp, sfPlayerMate),
+            evalSource = EvalSource.STOCKFISH,
+            evalBarWhitePercent = null
         )
     }
 
@@ -108,7 +178,7 @@ class OverlayEvalTracker(
         private const val MATE_SCORE_BASE_CP = 10_000
 
         /**
-         * Format engine evaluation into compact `+X.XX` / `-X.XX` or `MX` / `-MX`.
+         * Format engine or eval-bar evaluation into compact `+X.XX` / `-X.XX` or `MX` / `-MX`.
          */
         fun formatEvaluation(evalCp: Int?, mateIn: Int?): String {
             if (mateIn != null) {
@@ -143,8 +213,9 @@ class OverlayEvalTracker(
 }
 
 /**
- * Draggable floating HUD bar displaying ON/OFF switch, compact evaluation (`+X.XX` / `MX`),
- * best-move / blunder alert indicator, and quick game reset control.
+ * Draggable floating HUD bar displaying ON/OFF switch, compact evaluation (`+X.XX` / `MX`
+ * with real-time Eval Bar or Stockfish indicator), auto-detected camp (`Blancs` / `Noirs`),
+ * recalculated best move on every ply, blunder alert, and quick game reset control.
  */
 @SuppressLint("ViewConstructor")
 class FloatingOverlayView(
@@ -202,7 +273,7 @@ class FloatingOverlayView(
 
         tvEvalBadge = TextView(context).apply {
             text = "+0.00"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -211,7 +282,7 @@ class FloatingOverlayView(
         addView(tvEvalBadge)
 
         tvDetailStatus = TextView(context).apply {
-            text = "Prêt • 10m"
+            text = "Auto • Prêt"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(COLOR_TEXT_SUBTLE)
             setPadding(0, 0, dp(10f).roundToInt(), 0)
@@ -253,26 +324,43 @@ class FloatingOverlayView(
             return
         }
 
+        val campBadge = if (state.flipped) "N" else "B"
+        val turnBadge = if (state.whiteToMove) "trait B" else "trait N"
+        val sourceTag = if (state.evalSource == EvalSource.EVAL_BAR && state.evalBarWhitePercent != null) {
+            "Barre ${state.evalBarWhitePercent}%"
+        } else {
+            "SF"
+        }
+
         tvEvalBadge.text = state.evalText
+
+        if (state.isRecalculating) {
+            pillBackground.setColor(COLOR_BG_NORMAL)
+            pillBackground.setStroke(dp(1.5f).roundToInt(), COLOR_BORDER_NORMAL)
+            tvEvalBadge.setTextColor(Color.WHITE)
+            tvDetailStatus.text = "[$campBadge|$turnBadge] Calcul 200ms..."
+            tvDetailStatus.setTextColor(COLOR_TEXT_SUBTLE)
+            return
+        }
+
+        val moveArrow = OverlayEvalTracker.formatMoveArrowText(state.bestMoveUci)
+
         if (state.blunderAlert) {
             pillBackground.setColor(COLOR_BG_BLUNDER)
             pillBackground.setStroke(dp(2f).roundToInt(), COLOR_ACCENT_BLUNDER)
             tvEvalBadge.setTextColor(COLOR_ACCENT_AMBER)
-            val moveArrow = OverlayEvalTracker.formatMoveArrowText(state.bestMoveUci)
-            tvDetailStatus.text = "GAFFE (-${state.dropCp} cp) \u2022 $moveArrow"
+            tvDetailStatus.text = "GAFFE (-${state.dropCp}cp) \u2022 $moveArrow [$sourceTag]"
             tvDetailStatus.setTextColor(Color.WHITE)
         } else {
             pillBackground.setColor(COLOR_BG_NORMAL)
             pillBackground.setStroke(dp(1.5f).roundToInt(), COLOR_BORDER_NORMAL)
             tvEvalBadge.setTextColor(Color.WHITE)
 
-            if (state.showArrow && !state.bestMoveUci.isNullOrBlank()) {
-                val moveArrow = OverlayEvalTracker.formatMoveArrowText(state.bestMoveUci)
-                tvDetailStatus.text = "Meilleur: $moveArrow (P${state.depth})"
+            if (!state.bestMoveUci.isNullOrBlank()) {
+                tvDetailStatus.text = "[$campBadge|$turnBadge] Coup: $moveArrow \u2022 $sourceTag"
                 tvDetailStatus.setTextColor(COLOR_ACCENT_GREEN_TEXT)
             } else {
-                val sideLabel = if (state.whiteToMove) "Blancs" else "Noirs"
-                tvDetailStatus.text = "Trait: $sideLabel \u2022 P${state.depth}"
+                tvDetailStatus.text = "[$campBadge|$turnBadge] $sourceTag \u2022 P${state.depth}"
                 tvDetailStatus.setTextColor(COLOR_TEXT_SUBTLE)
             }
         }
@@ -416,7 +504,6 @@ class BoardArrowCanvasView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w < 16f || h < 16f) return
 
-        // Subtle frame border confirming calibrated board alignment
         canvas.drawRect(1.5f, 1.5f, w - 1.5f, h - 1.5f, borderPaint)
 
         val uci = moveUci
@@ -482,8 +569,41 @@ class BoardArrowCanvasView(context: Context) : View(context) {
 }
 
 /**
- * Attaches, repositions, updates, and removes the floating HUD and board arrow canvas
- * on Android's WindowManager (`TYPE_APPLICATION_OVERLAY`).
+ * Non-touch-blocking (`FLAG_NOT_TOUCHABLE`) outline showing the calibrated `eval_bar_bbox` zone.
+ */
+class EvalBarGuideView(context: Context) : View(context) {
+    private var visibleGuide: Boolean = true
+    private var barDetected: Boolean = false
+
+    private val guidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+    }
+
+    fun updateStatus(overlayEnabled: Boolean, detected: Boolean) {
+        visibleGuide = overlayEnabled
+        barDetected = detected
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (!visibleGuide) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w < 4f || h < 4f) return
+        guidePaint.color = if (barDetected) {
+            Color.parseColor("#6680ED99")
+        } else {
+            Color.parseColor("#33FFB703")
+        }
+        canvas.drawRect(1.5f, 1.5f, w - 1.5f, h - 1.5f, guidePaint)
+    }
+}
+
+/**
+ * Attaches, repositions, updates, and removes the floating HUD, board arrow canvas,
+ * and `eval_bar_bbox` guide on Android's WindowManager (`TYPE_APPLICATION_OVERLAY`).
  */
 class OverlayWindowController(
     context: Context,
@@ -493,9 +613,11 @@ class OverlayWindowController(
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val hudView = FloatingOverlayView(context, onToggleEnabled, onResetRequested)
     private val arrowView = BoardArrowCanvasView(context)
+    private val evalGuideView = EvalBarGuideView(context)
 
     private var hudAttached = false
     private var arrowAttached = false
+    private var evalGuideAttached = false
 
     private val overlayWindowType: Int
         get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -530,6 +652,18 @@ class OverlayWindowController(
         gravity = Gravity.TOP or Gravity.START
     }
 
+    private val evalGuideParams = WindowManager.LayoutParams(
+        24,
+        256,
+        overlayWindowType,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+    }
+
     init {
         hudView.setOnDragDeltaListener { dx, dy ->
             if (hudAttached) {
@@ -543,8 +677,9 @@ class OverlayWindowController(
         }
     }
 
-    fun show(calibration: BoardCalibration) {
+    fun show(calibration: BoardCalibration, evalBarBbox: EvalBarBbox? = null) {
         updateBoardCalibration(calibration)
+        updateEvalBarCalibration(evalBarBbox)
         if (!arrowAttached) {
             windowManager.addView(arrowView, arrowParams)
             arrowAttached = true
@@ -568,14 +703,49 @@ class OverlayWindowController(
         }
     }
 
+    fun updateEvalBarCalibration(evalBarBbox: EvalBarBbox?) {
+        if (evalBarBbox == null || !evalBarBbox.isValid) {
+            if (evalGuideAttached) {
+                try {
+                    windowManager.removeView(evalGuideView)
+                } catch (_: Exception) {
+                }
+                evalGuideAttached = false
+            }
+            return
+        }
+
+        evalGuideParams.x = evalBarBbox.left
+        evalGuideParams.y = evalBarBbox.top
+        evalGuideParams.width = evalBarBbox.width
+        evalGuideParams.height = evalBarBbox.height
+
+        if (!evalGuideAttached) {
+            try {
+                windowManager.addView(evalGuideView, evalGuideParams)
+                evalGuideAttached = true
+            } catch (_: Exception) {
+            }
+        } else {
+            try {
+                windowManager.updateViewLayout(evalGuideView, evalGuideParams)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun render(state: OverlayUiState) {
         hudView.renderState(state)
         arrowView.updateArrow(
             uciMove = state.bestMoveUci,
-            showArrow = state.showArrow,
+            showArrow = state.showArrow && !state.isRecalculating,
             blunderAlert = state.blunderAlert,
             isFlipped = state.flipped,
             overlayEnabled = state.overlayEnabled
+        )
+        evalGuideView.updateStatus(
+            overlayEnabled = state.overlayEnabled,
+            detected = state.evalSource == EvalSource.EVAL_BAR
         )
     }
 
@@ -593,6 +763,13 @@ class OverlayWindowController(
             } catch (_: Exception) {
             }
             arrowAttached = false
+        }
+        if (evalGuideAttached) {
+            try {
+                windowManager.removeView(evalGuideView)
+            } catch (_: Exception) {
+            }
+            evalGuideAttached = false
         }
     }
 }

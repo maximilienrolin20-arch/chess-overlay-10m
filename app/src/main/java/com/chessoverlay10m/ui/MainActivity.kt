@@ -25,7 +25,8 @@ import com.google.android.material.materialswitch.MaterialSwitch
 
 /**
  * Home activity handling SYSTEM_ALERT_WINDOW permission, MediaProjection authorization,
- * board calibration controls, and OverlayForegroundService lifecycle.
+ * automatic camp detection & board calibration, `eval_bar_bbox` calibration, and
+ * OverlayForegroundService lifecycle.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -34,11 +35,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvOverlayStatus: TextView
     private lateinit var tvEngineStatus: TextView
     private lateinit var tvClassifierStatus: TextView
+    private lateinit var tvDetectedSide: TextView
     private lateinit var tvBoardTopLabel: TextView
     private lateinit var tvBoardMarginLabel: TextView
     private lateinit var tvEloLabel: TextView
     private lateinit var tvBlunderLabel: TextView
+    private lateinit var tvEvalBarBboxSpec: TextView
+    private lateinit var tvEvalBarLeftLabel: TextView
+    private lateinit var tvEvalBarTopLabel: TextView
+    private lateinit var tvEvalBarWidthLabel: TextView
+    private lateinit var tvEvalBarHeightLabel: TextView
     private lateinit var tvServiceHint: TextView
+
+    private lateinit var switchAutoDetectSide: MaterialSwitch
+    private lateinit var switchFlipped: MaterialSwitch
+    private lateinit var switchEvalBarEnabled: MaterialSwitch
+    private lateinit var seekEvalBarLeft: SeekBar
+    private lateinit var seekEvalBarTop: SeekBar
+    private lateinit var seekEvalBarWidth: SeekBar
+    private lateinit var seekEvalBarHeight: SeekBar
 
     private lateinit var btnGrantOverlay: Button
     private lateinit var btnStartService: Button
@@ -69,7 +84,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.startForegroundService(this, serviceIntent)
             Toast.makeText(
                 this,
-                "Overlay 10m démarré. Ouvrez votre application d'échecs.",
+                "Overlay 10m démarré (camp auto + recalcul par coup + barre d'éval).",
                 Toast.LENGTH_SHORT
             ).show()
             refreshDiagnosticsUi()
@@ -94,6 +109,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        syncSideControlsFromSettings()
         refreshDiagnosticsUi()
     }
 
@@ -101,26 +117,48 @@ class MainActivity : AppCompatActivity() {
         tvOverlayStatus = findViewById(R.id.tvOverlayPermissionStatus)
         tvEngineStatus = findViewById(R.id.tvEngineStatus)
         tvClassifierStatus = findViewById(R.id.tvClassifierStatus)
+        tvDetectedSide = findViewById(R.id.tvDetectedSide)
         tvBoardTopLabel = findViewById(R.id.tvBoardTopLabel)
         tvBoardMarginLabel = findViewById(R.id.tvBoardMarginLabel)
         tvEloLabel = findViewById(R.id.tvEloLabel)
         tvBlunderLabel = findViewById(R.id.tvBlunderLabel)
+        tvEvalBarBboxSpec = findViewById(R.id.tvEvalBarBboxSpec)
+        tvEvalBarLeftLabel = findViewById(R.id.tvEvalBarLeftLabel)
+        tvEvalBarTopLabel = findViewById(R.id.tvEvalBarTopLabel)
+        tvEvalBarWidthLabel = findViewById(R.id.tvEvalBarWidthLabel)
+        tvEvalBarHeightLabel = findViewById(R.id.tvEvalBarHeightLabel)
         tvServiceHint = findViewById(R.id.tvServiceHint)
 
         btnGrantOverlay = findViewById(R.id.btnGrantOverlay)
         btnStartService = findViewById(R.id.btnStartService)
         btnStopService = findViewById(R.id.btnStopService)
 
-        val switchFlipped = findViewById<MaterialSwitch>(R.id.switchFlipped)
+        switchAutoDetectSide = findViewById(R.id.switchAutoDetectSide)
+        switchFlipped = findViewById(R.id.switchFlipped)
         val switchArrowsAlways = findViewById<MaterialSwitch>(R.id.switchShowArrowsAlways)
         val seekBoardTop = findViewById<SeekBar>(R.id.seekBoardTopPercent)
         val seekBoardMargin = findViewById<SeekBar>(R.id.seekBoardMarginPercent)
         val seekElo = findViewById<SeekBar>(R.id.seekElo)
         val seekBlunder = findViewById<SeekBar>(R.id.seekBlunderCp)
 
-        switchFlipped.isChecked = settings.flipped
+        switchEvalBarEnabled = findViewById(R.id.switchEvalBarEnabled)
+        seekEvalBarLeft = findViewById(R.id.seekEvalBarLeft)
+        seekEvalBarTop = findViewById(R.id.seekEvalBarTop)
+        seekEvalBarWidth = findViewById(R.id.seekEvalBarWidth)
+        seekEvalBarHeight = findViewById(R.id.seekEvalBarHeight)
+
+        syncSideControlsFromSettings()
+        switchAutoDetectSide.setOnCheckedChangeListener { _, isChecked ->
+            settings.autoDetectSide = isChecked
+            switchFlipped.isEnabled = !isChecked
+            updateDetectedSideLabel()
+        }
+
         switchFlipped.setOnCheckedChangeListener { _, isChecked ->
-            settings.flipped = isChecked
+            if (!settings.autoDetectSide) {
+                settings.flipped = isChecked
+                updateDetectedSideLabel()
+            }
         }
 
         switchArrowsAlways.isChecked = settings.showArrowsAlways
@@ -160,6 +198,39 @@ class MainActivity : AppCompatActivity() {
             updateBlunderLabel(dropCp)
         })
 
+        // Evaluation bar (eval_bar_bbox) controls
+        switchEvalBarEnabled.isChecked = settings.evalBarEnabled
+        seekEvalBarLeft.progress = settings.evalBarLeftPercent.coerceIn(0, 96)
+        seekEvalBarTop.progress = settings.evalBarTopPercent.coerceIn(0, 85)
+        seekEvalBarWidth.progress = (settings.evalBarWidthPercent - MIN_EVAL_BAR_WIDTH_PCT).coerceIn(0, 94)
+        seekEvalBarHeight.progress = (settings.evalBarHeightPercent - MIN_EVAL_BAR_HEIGHT_PCT).coerceIn(0, 88)
+        refreshEvalBarLabels()
+
+        switchEvalBarEnabled.setOnCheckedChangeListener { _, isChecked ->
+            settings.evalBarEnabled = isChecked
+            refreshEvalBarLabels()
+        }
+
+        seekEvalBarLeft.setOnSeekBarChangeListener(SimpleSeekListener { progress ->
+            settings.evalBarLeftPercent = progress
+            refreshEvalBarLabels()
+        })
+
+        seekEvalBarTop.setOnSeekBarChangeListener(SimpleSeekListener { progress ->
+            settings.evalBarTopPercent = progress
+            refreshEvalBarLabels()
+        })
+
+        seekEvalBarWidth.setOnSeekBarChangeListener(SimpleSeekListener { progress ->
+            settings.evalBarWidthPercent = MIN_EVAL_BAR_WIDTH_PCT + progress
+            refreshEvalBarLabels()
+        })
+
+        seekEvalBarHeight.setOnSeekBarChangeListener(SimpleSeekListener { progress ->
+            settings.evalBarHeightPercent = MIN_EVAL_BAR_HEIGHT_PCT + progress
+            refreshEvalBarLabels()
+        })
+
         btnGrantOverlay.setOnClickListener {
             openOverlayPermissionSettings()
         }
@@ -176,6 +247,47 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Overlay arrêté.", Toast.LENGTH_SHORT).show()
             refreshDiagnosticsUi()
         }
+    }
+
+    private fun syncSideControlsFromSettings() {
+        if (!::switchAutoDetectSide.isInitialized) return
+        val auto = settings.autoDetectSide
+        switchAutoDetectSide.isChecked = auto
+        switchFlipped.isChecked = settings.flipped
+        switchFlipped.isEnabled = !auto
+        updateDetectedSideLabel()
+    }
+
+    private fun updateDetectedSideLabel() {
+        val sideName = if (settings.flipped) "Noirs (flipped = true)" else "Blancs (flipped = false)"
+        tvDetectedSide.text = if (settings.autoDetectSide) {
+            "Mode auto actif (rangées 1-2 vs 7-8) • Dernier camp détecté : $sideName"
+        } else {
+            "Mode manuel actif • Camp sélectionné : $sideName"
+        }
+    }
+
+    private fun refreshEvalBarLabels() {
+        val enabled = settings.evalBarEnabled
+        seekEvalBarLeft.isEnabled = enabled
+        seekEvalBarTop.isEnabled = enabled
+        seekEvalBarWidth.isEnabled = enabled
+        seekEvalBarHeight.isEnabled = enabled
+
+        val l = settings.evalBarLeftPercent
+        val t = settings.evalBarTopPercent
+        val w = settings.evalBarWidthPercent
+        val h = settings.evalBarHeightPercent
+
+        tvEvalBarBboxSpec.text = if (enabled) {
+            "eval_bar_bbox = \"${settings.evalBarBbox}\" (gauche $l%, haut $t%, larg. $w%, haut. $h%)"
+        } else {
+            "eval_bar_bbox : Désactivée (repli direct sur l'évaluation Stockfish)"
+        }
+        tvEvalBarLeftLabel.text = "Position horizontale (gauche) : $l% de la largeur"
+        tvEvalBarTopLabel.text = "Position verticale (haut) : $t% de la hauteur"
+        tvEvalBarWidthLabel.text = "Largeur de la barre : $w% de la largeur"
+        tvEvalBarHeightLabel.text = "Hauteur de la barre : $h% de la hauteur"
     }
 
     private fun handleStartCaptureClicked() {
@@ -231,22 +343,22 @@ class MainActivity : AppCompatActivity() {
 
         val stockfishReady = UciEngineClient.isBinaryAvailable(this)
         tvEngineStatus.text = if (stockfishReady) {
-            "Stockfish ARM64 (libstockfish.so) : Prêt • movetime 200 ms"
+            "Stockfish ARM64 (libstockfish.so) : Prêt • go movetime 200 ms à chaque demi-coup"
         } else {
             "Stockfish ARM64 : Absent (placez libstockfish.so dans jniLibs/arm64-v8a/)"
         }
 
         val hasTflite = PieceClassifierFactory.hasBundledTfliteModel(this)
         tvClassifierStatus.text = if (hasTflite) {
-            "Vision : TflitePieceClassifier (assets/piece_classifier.tflite)"
+            "Vision : TflitePieceClassifier (assets/piece_classifier.tflite) + camp auto"
         } else {
-            "Vision : HeuristicPieceClassifier actif (modèle .tflite optionnel dans assets/)"
+            "Vision : HeuristicPieceClassifier + détection auto du camp & barre d'éval"
         }
 
         tvServiceHint.text = if (OverlayForegroundService.isRunningFlag) {
-            "Statut : OverlayForegroundService en cours d'exécution."
+            "Statut : OverlayForegroundService actif (camp auto + recalcul par coup + barre d'éval)."
         } else {
-            "Astuce : Ajustez la position verticale pour aligner le cadre bleu sur votre échiquier 2D."
+            "Astuce : Alignez l'échiquier et (optionnel) la zone eval_bar_bbox sur la barre d'évaluation."
         }
     }
 
@@ -282,5 +394,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val MIN_UCI_ELO = 1320
         private const val MIN_BLUNDER_CP = 50
+        private const val MIN_EVAL_BAR_WIDTH_PCT = 1
+        private const val MIN_EVAL_BAR_HEIGHT_PCT = 2
     }
 }

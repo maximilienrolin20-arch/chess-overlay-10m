@@ -2,10 +2,12 @@
 
 Application Android native en **Kotlin** dédiée à l'entraînement sur parties d'échecs rapides de **10 minutes**, combinant :
 - Capture d'écran temps réel (`MediaProjection` dans `OverlayForegroundService`),
-- Suivi différentiel `8x8` par `MAE` et maintien de l'état `FEN` + trait (`BoardTracker` + `ChessPosition`),
+- **Détection automatique du camp (Blancs ou Noirs)** dès la stabilisation de l'échiquier en analysant les rangées du bas (`rangées 1-2` visuelles) face aux rangées du haut (`rangées 7-8` visuelles) : les pièces situées en bas déterminent automatiquement le camp de l'utilisateur (`flipped` + trait `w` / `b`), sans réglage manuel obligatoire, y compris lors du lancement d'une nouvelle partie,
+- **Recalcul du meilleur coup à chaque demi-coup / coup** : à chaque changement de position validé par le suivi différentiel `8x8` (`MAE`), la flèche précédente est effacée immédiatement et une recherche courte Stockfish (`go movetime 200`) actualise le meilleur coup sans jamais rester figée,
+- **Lecture temps réel de la barre d'évaluation (`eval_bar_bbox`)** : zone dédiée calibrable (`EvalBarReader` + cadre visuel `EvalBarGuideView`) qui mesure la proportion Blancs/Noirs de la barre à chaque coup et bascule automatiquement en repli sur l'évaluation Stockfish si la barre est absente ou masquée,
 - Classification des cases via l'interface `PieceClassifier` (`HeuristicPieceClassifier` intégré immédiatement fonctionnel, ou modèle `.tflite` optionnel dans `assets/`),
-- Moteur **Stockfish UCI ARM64** local limité à un Elo d'entraînement configurable (`UCI_Elo 1600`, `movetime 200 ms`),
-- Overlay flottant déplaçable (`FloatingOverlayView`) avec bouton `ON/OFF`, lecture compacte (`+X.XX` ou `MX`), flèche non bloquante (`FLAG_NOT_TOUCHABLE`) et alerte de gaffe (`blunderDropCp = 150 cp`).
+- Moteur **Stockfish 16 NNUE UCI ARM64** local limité à un Elo d'entraînement configurable (`UCI_Elo 1600`, `movetime 200 ms`),
+- Overlay flottant déplaçable (`FloatingOverlayView`) avec bouton `ON/OFF`, badge camp/trait/source (`Barre XX%` ou `SF`), lecture compacte (`+X.XX` ou `MX`), flèche non bloquante (`FLAG_NOT_TOUCHABLE`) et alerte de gaffe (`blunderDropCp = 150 cp`).
 
 ## Architecture du projet
 
@@ -23,7 +25,7 @@ ChessOverlay10m/
 │       │   │   └── MODELS_README.txt          # Emplacement optionnel pour piece_classifier.tflite
 │       │   ├── jniLibs/
 │       │   │   └── arm64-v8a/
-│       │   │       └── libstockfish.so        # Binaire natif Stockfish ARM64
+│       │   │       └── libstockfish.so        # Binaire natif Stockfish 16 NNUE ARM64
 │       │   ├── java/com/chessoverlay10m/
 │       │   │   ├── engine/
 │       │   │   │   ├── EngineAnalysis.kt
@@ -31,6 +33,7 @@ ChessOverlay10m/
 │       │   │   ├── vision/
 │       │   │   │   ├── ChessPosition.kt
 │       │   │   │   ├── PieceClassifier.kt
+│       │   │   │   ├── EvalBarReader.kt
 │       │   │   │   └── BoardTracker.kt
 │       │   │   ├── overlay/
 │       │   │   │   └── FloatingOverlayView.kt
@@ -44,6 +47,12 @@ ChessOverlay10m/
 │           └── ChessOverlayUnitTest.kt
 ```
 
+## Configuration & calibrage (`eval_bar_bbox` et détection du camp)
+
+Dans l'écran principal (`MainActivity` / `OverlaySettings`) :
+1. **Détection automatique du camp (`auto_detect_side = true` par défaut)** : compare automatiquement la couleur dominante des pièces sur les deux rangées inférieures face aux deux rangées supérieures dès que le plateau est stable, ajuste `flipped` (`false` = Blancs en bas, `true` = Noirs en bas) et suit chaque demi-coup (`w` / `b`).
+2. **Zone de barre d'évaluation (`eval_bar_bbox`, par défaut `"0,22,3,45"` en `%` d'écran : gauche, haut, largeur, hauteur)** : un cadre fin non bloquant indique la zone lue à l'écran (contour **vert** lorsque la barre bimodale Blanc/Noir est reconnue, **orange** lors du repli automatique sur Stockfish).
+
 ## Où placer `libstockfish.so` (ARM64)
 
 Placez votre exécutable Android ARM64 (`aarch64` / `arm64-v8a`) renommé en `libstockfish.so` exactement à l'emplacement suivant :
@@ -52,7 +61,7 @@ Placez votre exécutable Android ARM64 (`aarch64` / `arm64-v8a`) renommé en `li
 app/src/main/jniLibs/arm64-v8a/libstockfish.so
 ```
 
-> **Note :** Un binaire officiel Stockfish ARM64 (`arm64-v8a`) est déjà inclus à cet emplacement dans ce dépôt pour permettre une utilisation immédiate de l'APK compilé. Grâce à `useLegacyPackaging = true` (`app/build.gradle.kts`) et `android:extractNativeLibs="true"` (`AndroidManifest.xml`), Android extrait automatiquement `libstockfish.so` dans `nativeLibraryDir` avec la permission d'exécution (`+x`) sur Android 8 à Android 15, avec repli d'extraction automatique dans `UciEngineClient.resolveStockfishExecutable`.
+> **Note :** Un binaire officiel Stockfish 16 NNUE ARM64 (`arm64-v8a`) est déjà inclus à cet emplacement dans ce dépôt pour permettre une utilisation immédiate de l'APK compilé. Grâce à `useLegacyPackaging = true` (`app/build.gradle.kts`), Android extrait automatiquement `libstockfish.so` dans `nativeLibraryDir` avec la permission d'exécution (`+x`), avec repli d'extraction automatique dans `UciEngineClient.resolveStockfishExecutable`.
 
 ## Modèle `.tflite` optionnel (13 classes)
 
