@@ -19,6 +19,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.chessoverlay10m.engine.EngineAnalysis
+import com.chessoverlay10m.engine.MoveHistoryAdvisor
 import com.chessoverlay10m.vision.BoardCalibration
 import com.chessoverlay10m.vision.EvalBarBbox
 import com.chessoverlay10m.vision.EvalBarReading
@@ -40,6 +41,10 @@ data class OverlayUiState(
     val evalSource: EvalSource = EvalSource.STOCKFISH,
     val evalBarWhitePercent: Int? = null,
     val bestMoveUci: String? = null,
+    val selectedPvRank: Int = 1,
+    val antiRepetitionApplied: Boolean = false,
+    val repetitionWarning: Boolean = false,
+    val avoidedMoveUci: String? = null,
     val blunderAlert: Boolean = false,
     val dropCp: Int = 0,
     val showArrow: Boolean = false,
@@ -50,17 +55,20 @@ data class OverlayUiState(
 )
 
 /**
- * Combines live evaluation bar readings (`eval_bar_bbox`, with automatic fallback to Stockfish)
- * and fresh Stockfish `go movetime 200` best-move results, while tracking blunder drops.
+ * Combines live evaluation bar readings (`eval_bar_bbox`, with automatic fallback to Stockfish),
+ * fresh Stockfish `go movetime 200` best-move results on every White and Black move,
+ * `MoveHistoryAdvisor` anti-repetition filtering (`MultiPV`), and blunder drop alerts.
  */
 class OverlayEvalTracker(
     var blunderDropCp: Int = DEFAULT_BLUNDER_DROP_CP,
-    var showArrowsAlways: Boolean = true
+    var showArrowsAlways: Boolean = true,
+    val historyAdvisor: MoveHistoryAdvisor = MoveHistoryAdvisor()
 ) {
     private var previousPlayerScoreCp: Int? = null
 
     fun reset() {
         previousPlayerScoreCp = null
+        historyAdvisor.reset()
     }
 
     fun evaluate(
@@ -68,51 +76,65 @@ class OverlayEvalTracker(
         analysis: EngineAnalysis,
         flipped: Boolean,
         overlayEnabled: Boolean,
-        evalBarReading: EvalBarReading? = null
+        evalBarReading: EvalBarReading? = null,
+        playedMoveUci: String? = null
     ): OverlayUiState {
         val tokens = fen.trim().split(Regex("\\s+"))
         val whiteToMove = tokens.getOrNull(1) != "b"
         val playerIsWhite = !flipped
         val uciSign = if (whiteToMove == playerIsWhite) 1 else -1
 
-        val sfPlayerCp = analysis.evalCp?.let { it * uciSign }
-        val sfPlayerMate = analysis.mateIn?.let { it * uciSign }
+        // Anti-repetition move selection across recent played moves & recent evaluated FENs
+        val selection = historyAdvisor.selectBestMove(
+            fen = fen,
+            analysis = analysis,
+            explicitPlayedMoveUci = playedMoveUci
+        )
+
+        val chosenEvalCp = selection.evalCp ?: analysis.evalCp
+        val chosenMateIn = selection.mateIn ?: analysis.mateIn
+
+        val sfPositionPlayerCp = analysis.evalCp?.let { it * uciSign }
+        val sfPositionPlayerMate = analysis.mateIn?.let { it * uciSign }
+        val sfDisplayPlayerCp = chosenEvalCp?.let { it * uciSign }
+        val sfDisplayPlayerMate = chosenMateIn?.let { it * uciSign }
 
         val useEvalBar = evalBarReading != null && evalBarReading.detected
         val activeSource: EvalSource
         val formattedEval: String
-        val effectiveCp: Int?
+        val positionCpForBlunder: Int?
         val barWhitePct: Int?
 
         if (useEvalBar && evalBarReading != null) {
             activeSource = EvalSource.EVAL_BAR
             val barPlayerCp = if (flipped) -evalBarReading.whiteEvalCp else evalBarReading.whiteEvalCp
-            formattedEval = sfPlayerMate?.let { formatEvaluation(null, it) }
+            formattedEval = sfDisplayPlayerMate?.let { formatEvaluation(null, it) }
                 ?: formatEvaluation(barPlayerCp, null)
-            effectiveCp = toUnifiedCentipawns(barPlayerCp, sfPlayerMate)
+            positionCpForBlunder = toUnifiedCentipawns(barPlayerCp, sfPositionPlayerMate)
             barWhitePct = evalBarReading.whitePercent
         } else {
             activeSource = EvalSource.STOCKFISH
-            formattedEval = formatEvaluation(sfPlayerCp, sfPlayerMate)
-            effectiveCp = toUnifiedCentipawns(sfPlayerCp, sfPlayerMate)
+            formattedEval = formatEvaluation(sfDisplayPlayerCp, sfDisplayPlayerMate)
+            positionCpForBlunder = toUnifiedCentipawns(sfPositionPlayerCp, sfPositionPlayerMate)
             barWhitePct = null
         }
 
         var isBlunder = false
         var computedDrop = 0
-        if (effectiveCp != null) {
+        if (positionCpForBlunder != null) {
             val prev = previousPlayerScoreCp
             if (prev != null) {
-                computedDrop = (prev - effectiveCp).coerceAtLeast(0)
+                computedDrop = (prev - positionCpForBlunder).coerceAtLeast(0)
                 if (computedDrop >= blunderDropCp) {
                     isBlunder = true
                 }
             }
-            previousPlayerScoreCp = effectiveCp
+            previousPlayerScoreCp = positionCpForBlunder
         }
 
+        val chosenMove = selection.recommendedMove
         val shouldShowArrow = overlayEnabled &&
-            !analysis.bestMove.isNullOrBlank() &&
+            !chosenMove.isNullOrBlank() &&
             (showArrowsAlways || isBlunder)
 
         return OverlayUiState(
@@ -120,7 +142,11 @@ class OverlayEvalTracker(
             evalText = formattedEval,
             evalSource = activeSource,
             evalBarWhitePercent = barWhitePct,
-            bestMoveUci = analysis.bestMove,
+            bestMoveUci = chosenMove,
+            selectedPvRank = selection.selectedPvRank,
+            antiRepetitionApplied = selection.antiRepetitionApplied,
+            repetitionWarning = selection.repetitionWarning,
+            avoidedMoveUci = selection.avoidedMove,
             blunderAlert = overlayEnabled && isBlunder,
             dropCp = computedDrop,
             showArrow = shouldShowArrow,
@@ -344,12 +370,17 @@ class FloatingOverlayView(
         }
 
         val moveArrow = OverlayEvalTracker.formatMoveArrowText(state.bestMoveUci)
+        val repSuffix = when {
+            state.antiRepetitionApplied -> " \u2022 PV${state.selectedPvRank} anti-rép."
+            state.repetitionWarning -> " \u2022 \u26A0 Répétition"
+            else -> ""
+        }
 
         if (state.blunderAlert) {
             pillBackground.setColor(COLOR_BG_BLUNDER)
             pillBackground.setStroke(dp(2f).roundToInt(), COLOR_ACCENT_BLUNDER)
             tvEvalBadge.setTextColor(COLOR_ACCENT_AMBER)
-            tvDetailStatus.text = "GAFFE (-${state.dropCp}cp) \u2022 $moveArrow [$sourceTag]"
+            tvDetailStatus.text = "GAFFE (-${state.dropCp}cp) \u2022 $moveArrow [$sourceTag]$repSuffix"
             tvDetailStatus.setTextColor(Color.WHITE)
         } else {
             pillBackground.setColor(COLOR_BG_NORMAL)
@@ -357,8 +388,10 @@ class FloatingOverlayView(
             tvEvalBadge.setTextColor(Color.WHITE)
 
             if (!state.bestMoveUci.isNullOrBlank()) {
-                tvDetailStatus.text = "[$campBadge|$turnBadge] Coup: $moveArrow \u2022 $sourceTag"
-                tvDetailStatus.setTextColor(COLOR_ACCENT_GREEN_TEXT)
+                tvDetailStatus.text = "[$campBadge|$turnBadge] Coup: $moveArrow \u2022 $sourceTag$repSuffix"
+                tvDetailStatus.setTextColor(
+                    if (state.repetitionWarning) COLOR_ACCENT_AMBER else COLOR_ACCENT_GREEN_TEXT
+                )
             } else {
                 tvDetailStatus.text = "[$campBadge|$turnBadge] $sourceTag \u2022 P${state.depth}"
                 tvDetailStatus.setTextColor(COLOR_TEXT_SUBTLE)
@@ -451,6 +484,8 @@ class FloatingOverlayView(
 /**
  * Non-touch-blocking (`FLAG_NOT_TOUCHABLE`) board canvas overlay that draws
  * the best-move arrow directly over the calibrated 8x8 chessboard squares.
+ * Uses electric-cyan (`#00E5FF`) / neon-magenta (`#FF00C8`) hues matched by `OverlayChromaFilter`
+ * and hollow ring endpoints so piece silhouettes stay completely visible to vision & player.
  */
 class BoardArrowCanvasView(context: Context) : View(context) {
 
@@ -462,13 +497,13 @@ class BoardArrowCanvasView(context: Context) : View(context) {
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 3f
-        color = Color.parseColor("#444EA8DE")
+        color = Color.parseColor("#4400E5FF")
     }
 
     private val shaftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
-        strokeWidth = 16f
+        strokeWidth = 14f
     }
 
     private val headPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -513,35 +548,50 @@ class BoardArrowCanvasView(context: Context) : View(context) {
         val toPt = squareCenter(uci.substring(2, 4), w, h, flipped) ?: return
 
         val arrowColor = if (isBlunderAlert) {
-            Color.parseColor("#D9FF4D6D")
+            Color.parseColor("#D0FF00C8")
         } else {
-            Color.parseColor("#CC38B000")
+            Color.parseColor("#C800E5FF")
         }
 
         val cellSize = w / 8f
         shaftPaint.color = arrowColor
-        shaftPaint.strokeWidth = (cellSize * 0.16f).coerceIn(8f, 24f)
+        shaftPaint.strokeWidth = (cellSize * 0.14f).coerceIn(7f, 20f)
         headPaint.color = arrowColor
         originRingPaint.color = arrowColor
-        originRingPaint.strokeWidth = (cellSize * 0.07f).coerceIn(4f, 10f)
+        originRingPaint.strokeWidth = (cellSize * 0.065f).coerceIn(3.5f, 9f)
 
-        canvas.drawCircle(fromPt.first, fromPt.second, cellSize * 0.22f, originRingPaint)
+        val ringRadius = cellSize * 0.34f
+        canvas.drawCircle(fromPt.first, fromPt.second, ringRadius, originRingPaint)
+        canvas.drawCircle(toPt.first, toPt.second, ringRadius, originRingPaint)
 
-        val angle = atan2(toPt.second - fromPt.second, toPt.first - fromPt.first)
-        val headLength = (cellSize * 0.42f).coerceAtLeast(18f)
+        val dx = toPt.first - fromPt.first
+        val dy = toPt.second - fromPt.second
+        val dist = hypot(dx, dy)
+        val angle = atan2(dy, dx)
+
+        val startOffset = minOf(ringRadius, dist * 0.25f)
+        val tipOffset = minOf(cellSize * 0.22f, dist * 0.22f)
+        val shaftStartX = fromPt.first + cos(angle) * startOffset
+        val shaftStartY = fromPt.second + sin(angle) * startOffset
+        val tipX = toPt.first - cos(angle) * tipOffset
+        val tipY = toPt.second - sin(angle) * tipOffset
+
+        val headLength = (cellSize * 0.36f).coerceAtLeast(15f)
         val headWingAngle = 0.55f
 
-        val shaftEndX = toPt.first - cos(angle) * (headLength * 0.65f)
-        val shaftEndY = toPt.second - sin(angle) * (headLength * 0.65f)
-        canvas.drawLine(fromPt.first, fromPt.second, shaftEndX, shaftEndY, shaftPaint)
+        val shaftEndX = tipX - cos(angle) * (headLength * 0.65f)
+        val shaftEndY = tipY - sin(angle) * (headLength * 0.65f)
+        if (dist > startOffset + tipOffset + headLength * 0.4f) {
+            canvas.drawLine(shaftStartX, shaftStartY, shaftEndX, shaftEndY, shaftPaint)
+        }
 
-        val leftX = toPt.first - headLength * cos(angle - headWingAngle)
-        val leftY = toPt.second - headLength * sin(angle - headWingAngle)
-        val rightX = toPt.first - headLength * cos(angle + headWingAngle)
-        val rightY = toPt.second - headLength * sin(angle + headWingAngle)
+        val leftX = tipX - headLength * cos(angle - headWingAngle)
+        val leftY = tipY - headLength * sin(angle - headWingAngle)
+        val rightX = tipX - headLength * cos(angle + headWingAngle)
+        val rightY = tipY - headLength * sin(angle + headWingAngle)
 
         arrowHeadPath.reset()
-        arrowHeadPath.moveTo(toPt.first, toPt.second)
+        arrowHeadPath.moveTo(tipX, tipY)
         arrowHeadPath.lineTo(leftX, leftY)
         arrowHeadPath.lineTo(rightX, rightY)
         arrowHeadPath.close()

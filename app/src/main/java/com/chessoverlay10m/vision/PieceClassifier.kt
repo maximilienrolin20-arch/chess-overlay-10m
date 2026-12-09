@@ -44,6 +44,18 @@ interface PieceClassifier : Closeable {
 }
 
 /**
+ * Recognizes high-saturation electric-cyan (`#00E5FF`) and neon-magenta (`#FF00C8`) pixels
+ * drawn by `BoardArrowCanvasView` so screen-captured overlay arrows never pollute piece vision.
+ */
+object OverlayChromaFilter {
+    fun isOverlayArrowPixel(r: Int, g: Int, b: Int): Boolean {
+        val isElectricCyan = (b >= 155 && g >= 145 && (b - r) >= 80 && (g - r) >= 70)
+        val isNeonMagenta = (r >= 165 && b >= 135 && (r - g) >= 115 && (b - g) >= 90)
+        return isElectricCyan || isNeonMagenta
+    }
+}
+
+/**
  * Immediate model-free fallback classifier operating on 2D mobile chessboards.
  *
  * Compares outer square border pixels (board tile background color) against the
@@ -76,10 +88,15 @@ class HeuristicPieceClassifier(
                 val isOuterX = x < borderX || x >= w - borderX
                 if (isOuterX || isOuterY) {
                     val c = px[y * w + x]
-                    bgSumR += (c shr 16) and 0xFF
-                    bgSumG += (c shr 8) and 0xFF
-                    bgSumB += c and 0xFF
-                    bgCount++
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    if (!OverlayChromaFilter.isOverlayArrowPixel(r, g, b)) {
+                        bgSumR += r
+                        bgSumG += g
+                        bgSumB += b
+                        bgCount++
+                    }
                 }
             }
         }
@@ -111,11 +128,18 @@ class HeuristicPieceClassifier(
 
         for (y in innerY0 until innerY1) {
             for (x in innerX0 until innerX1) {
-                innerTotal++
                 val c = px[y * w + x]
-                val r = ((c shr 16) and 0xFF).toFloat()
-                val g = ((c shr 8) and 0xFF).toFloat()
-                val b = (c and 0xFF).toFloat()
+                val ri = (c shr 16) and 0xFF
+                val gi = (c shr 8) and 0xFF
+                val bi = c and 0xFF
+                if (OverlayChromaFilter.isOverlayArrowPixel(ri, gi, bi)) {
+                    continue
+                }
+
+                innerTotal++
+                val r = ri.toFloat()
+                val g = gi.toFloat()
+                val b = bi.toFloat()
                 val luma = 0.299f * r + 0.587f * g + 0.114f * b
 
                 val maxChannelDelta = maxOf(abs(r - bgR), abs(g - bgG), abs(b - bgB))

@@ -120,7 +120,8 @@ class UciEngineClient(
     }
 
     /**
-     * Evaluate a FEN string with `go movetime` and parse multipv 1 + bestmove.
+     * Evaluate a FEN string with `position fen ...` and `go movetime ...`,
+     * parsing `multipv 1..N` candidate lines and `bestmove`.
      */
     fun analyze(fen: String, movetimeMs: Int = defaultMovetimeMs): EngineAnalysis {
         val cleanFen = fen.trim()
@@ -141,9 +142,26 @@ class UciEngineClient(
             var latestDepth = 0
             var latestCp: Int? = null
             var latestMate: Int? = null
+            val pvByRank = sortedMapOf<Int, PvLine>()
 
             while (true) {
                 val line = readLineLocked(deadlineMs)
+
+                val pvLine = parseMultiPvInfoLine(line)
+                if (pvLine != null) {
+                    val existing = pvByRank[pvLine.multipv]
+                    if (existing == null || pvLine.depth >= existing.depth) {
+                        pvByRank[pvLine.multipv] = pvLine
+                    }
+                    if (pvLine.multipv == 1) {
+                        if (pvLine.depth > 0) {
+                            latestDepth = pvLine.depth
+                        }
+                        latestCp = pvLine.evalCp
+                        latestMate = pvLine.mateIn
+                    }
+                    continue
+                }
 
                 val info = parseInfoLine(line)
                 if (info != null) {
@@ -157,12 +175,24 @@ class UciEngineClient(
 
                 val bestPair = parseBestMoveLine(line)
                 if (bestPair != null) {
+                    val primaryMove = bestPair.first
+                    if (!primaryMove.isNullOrBlank() && !pvByRank.containsKey(1)) {
+                        pvByRank[1] = PvLine(
+                            multipv = 1,
+                            move = primaryMove,
+                            ponder = bestPair.second,
+                            evalCp = latestCp,
+                            mateIn = latestMate,
+                            depth = latestDepth
+                        )
+                    }
                     return EngineAnalysis(
-                        bestMove = bestPair.first,
+                        bestMove = primaryMove,
                         ponder = bestPair.second,
                         evalCp = latestCp,
                         mateIn = latestMate,
-                        depth = latestDepth
+                        depth = latestDepth,
+                        multiPvLines = pvByRank.values.toList()
                     )
                 }
             }
@@ -360,6 +390,69 @@ class UciEngineClient(
             val depth = if (depthIdx != -1) tokens.getOrNull(depthIdx + 1)?.toIntOrNull() else null
 
             return ParsedInfo(depth = depth, evalCp = evalCp, mateIn = mateIn)
+        }
+
+        /**
+         * Parse any UCI `info ... [multipv k] ... score (cp|mate) X ... pv <move1> [move2]` line.
+         */
+        fun parseMultiPvInfoLine(line: String): PvLine? {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("info ")) {
+                return null
+            }
+            val tokens = trimmed.split(Regex("\\s+"))
+            if (tokens.size >= 2 && tokens[1] == "string") {
+                return null
+            }
+
+            val multiPvIdx = tokens.indexOf("multipv")
+            val pvNum = if (multiPvIdx != -1) {
+                tokens.getOrNull(multiPvIdx + 1)?.toIntOrNull() ?: return null
+            } else {
+                1
+            }
+            if (pvNum < 1) {
+                return null
+            }
+
+            val scoreIdx = tokens.indexOf("score")
+            if (scoreIdx == -1 || scoreIdx + 2 >= tokens.size) {
+                return null
+            }
+            val scoreKind = tokens[scoreIdx + 1]
+            val scoreVal = tokens[scoreIdx + 2].toIntOrNull() ?: return null
+
+            var evalCp: Int? = null
+            var mateIn: Int? = null
+            when (scoreKind) {
+                "cp" -> evalCp = scoreVal
+                "mate" -> mateIn = scoreVal
+                else -> return null
+            }
+
+            val pvIdx = tokens.indexOf("pv")
+            if (pvIdx == -1 || pvIdx + 1 >= tokens.size) {
+                return null
+            }
+            val firstMove = tokens[pvIdx + 1]
+            if (firstMove.length < 4 || firstMove == "(none)" || firstMove == "0000") {
+                return null
+            }
+            val ponderMove = tokens.getOrNull(pvIdx + 2)?.takeIf {
+                it.length >= 4 && it != "(none)" && it != "0000"
+            }
+
+            val depthIdx = tokens.indexOf("depth")
+            val depth = if (depthIdx != -1) tokens.getOrNull(depthIdx + 1)?.toIntOrNull() ?: 0 else 0
+
+            return PvLine(
+                multipv = pvNum,
+                move = firstMove,
+                ponder = ponderMove,
+                evalCp = evalCp,
+                mateIn = mateIn,
+                depth = depth
+            )
         }
 
         /**

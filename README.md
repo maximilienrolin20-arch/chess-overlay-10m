@@ -3,10 +3,12 @@
 Application Android native en **Kotlin** dédiée à l'entraînement sur parties d'échecs rapides de **10 minutes**, combinant :
 - Capture d'écran temps réel (`MediaProjection` dans `OverlayForegroundService`),
 - **Détection automatique du camp (Blancs ou Noirs)** dès la stabilisation de l'échiquier en analysant les rangées du bas (`rangées 1-2` visuelles) face aux rangées du haut (`rangées 7-8` visuelles) : les pièces situées en bas déterminent automatiquement le camp de l'utilisateur (`flipped` + trait `w` / `b`), sans réglage manuel obligatoire, y compris lors du lancement d'une nouvelle partie,
-- **Recalcul du meilleur coup à chaque demi-coup / coup** : à chaque changement de position validé par le suivi différentiel `8x8` (`MAE`), la flèche précédente est effacée immédiatement et une recherche courte Stockfish (`go movetime 200`) actualise le meilleur coup sans jamais rester figée,
+- **Mémoire persistante des 64 cases (`a1`–`h8`)** dans `BoardTracker` : conserve l'état complet des 64 cases et leurs patchs de référence d'un coup à l'autre, ne met à jour que les cases modifiées détectées par `MAE` (en filtrant les surbrillances et la flèche d'overlay `OverlayChromaFilter`), et reconstruit le `FEN` complet sans jamais perdre les pièces non déplacées,
+- **Réévaluation automatique à chaque coup (Blancs et Noirs)** : dès qu'un coup blanc ou noir est stabilisé, met à jour le trait (`w` ou `b`), envoie `position fen ...` et `go movetime 200` à Stockfish, et actualise immédiatement l'évaluation et le meilleur coup,
+- **Anti-répétition des coups conseillés (`MoveHistoryAdvisor` + `MultiPV`)** : conserve l'historique des derniers coups joués et des derniers `FEN` évalués pour éviter les allers-retours immédiats et les boucles de position en sélectionnant automatiquement l'alternative suivante dans `MultiPV` (`PV2 anti-rép.`) ou en signalant la répétition (`⚠ Répétition`),
 - **Lecture temps réel de la barre d'évaluation (`eval_bar_bbox`)** : zone dédiée calibrable (`EvalBarReader` + cadre visuel `EvalBarGuideView`) qui mesure la proportion Blancs/Noirs de la barre à chaque coup et bascule automatiquement en repli sur l'évaluation Stockfish si la barre est absente ou masquée,
 - Classification des cases via l'interface `PieceClassifier` (`HeuristicPieceClassifier` intégré immédiatement fonctionnel, ou modèle `.tflite` optionnel dans `assets/`),
-- Moteur **Stockfish 16 NNUE UCI ARM64** local limité à un Elo d'entraînement configurable (`UCI_Elo 1600`, `movetime 200 ms`),
+- Moteur **Stockfish 16 NNUE UCI ARM64** local limité à un Elo d'entraînement configurable (`UCI_Elo 1600`, `movetime 200 ms`, `MultiPV 2`),
 - Overlay flottant déplaçable (`FloatingOverlayView`) avec bouton `ON/OFF`, badge camp/trait/source (`Barre XX%` ou `SF`), lecture compacte (`+X.XX` ou `MX`), flèche non bloquante (`FLAG_NOT_TOUCHABLE`) et alerte de gaffe (`blunderDropCp = 150 cp`).
 
 ## Architecture du projet
@@ -29,6 +31,7 @@ ChessOverlay10m/
 │       │   ├── java/com/chessoverlay10m/
 │       │   │   ├── engine/
 │       │   │   │   ├── EngineAnalysis.kt
+│       │   │   │   ├── MoveHistoryAdvisor.kt
 │       │   │   │   └── UciEngineClient.kt
 │       │   │   ├── vision/
 │       │   │   │   ├── ChessPosition.kt

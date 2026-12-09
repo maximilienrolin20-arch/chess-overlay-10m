@@ -602,5 +602,70 @@ class ChessPosition(
             }
             return cleaned
         }
+
+        /**
+         * Canonical position identity (`<placement> <activeSide> <castling>`) ignoring move clocks
+         * so repeated board states are detected accurately across plies.
+         */
+        fun canonicalPositionKey(fen: String): String {
+            val tokens = fen.trim().split(Regex("\\s+"))
+            val board = tokens.getOrElse(0) { "" }
+            val side = tokens.getOrElse(1) { "w" }
+            val castling = tokens.getOrElse(2) { "-" }
+            return "$board $side $castling"
+        }
+
+        /**
+         * Infer the UCI move (`e2e4`, `g1f3`, etc.) that transitioned `prevFen` to `nextFen`.
+         */
+        fun inferMoveUci(prevFen: String, nextFen: String): String? {
+            val prev = runCatching { fromFen(prevFen) }.getOrNull() ?: return null
+            val next = runCatching { fromFen(nextFen) }.getOrNull() ?: return null
+            val nextSquares = next.copySquares()
+
+            for (candidateStart in listOf(prev, prev.withTurn(!prev.whiteToMove))) {
+                val inactiveSign = if (candidateStart.whiteToMove) -1 else 1
+                if (candidateStart.isKingInCheck(inactiveSign)) continue
+                for (move in candidateStart.generateLegalMoves()) {
+                    if (candidateStart.applyMove(move).matchesExactSquares(nextSquares)) {
+                        return move.toUci()
+                    }
+                }
+            }
+
+            // Fallback: single-piece relocation diff
+            var vacatedIdx = -1
+            var arrivedIdx = -1
+            var vacatedCount = 0
+            var arrivedCount = 0
+            for (i in 0 until 64) {
+                val p0 = prev.pieceAt(i)
+                val p1 = next.pieceAt(i)
+                if (p0 != PieceLabel.EMPTY && p1 == PieceLabel.EMPTY) {
+                    vacatedIdx = i
+                    vacatedCount++
+                } else if (p1 != PieceLabel.EMPTY && p0 != p1) {
+                    arrivedIdx = i
+                    arrivedCount++
+                }
+            }
+            return if (vacatedCount == 1 && arrivedCount == 1) {
+                "${indexToAlgebraic(vacatedIdx)}${indexToAlgebraic(arrivedIdx)}"
+            } else {
+                null
+            }
+        }
+    }
+
+    fun withTurn(newWhiteToMove: Boolean): ChessPosition {
+        if (newWhiteToMove == whiteToMove) return this
+        return ChessPosition(
+            squares = squares.copyOf(),
+            whiteToMove = newWhiteToMove,
+            castlingMask = castlingMask,
+            epSquare = null,
+            halfmoveClock = halfmoveClock,
+            fullmoveNumber = fullmoveNumber
+        )
     }
 }

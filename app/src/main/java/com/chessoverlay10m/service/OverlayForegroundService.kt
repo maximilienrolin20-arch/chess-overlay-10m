@@ -185,7 +185,7 @@ class OverlayForegroundService : Service() {
         pieceClassifier = classifier
         boardTracker = BoardTracker(
             classifier = classifier,
-            squareDiffThreshold = 12.0f,
+            squareDiffThreshold = 8.5f,
             stabilityPolls = 2,
             minConfidence = 0.65f,
             initialFen = ChessPosition.STARTING_FEN
@@ -222,11 +222,10 @@ class OverlayForegroundService : Service() {
             context = this,
             onToggleEnabled = { enabled ->
                 overlayEnabled = enabled
-                val latest = lastAnalysis
-                currentUiState = if (latest != null && enabled) {
+                currentUiState = if (lastAnalysis != null && enabled) {
                     currentUiState.copy(
                         overlayEnabled = true,
-                        showArrow = !latest.bestMove.isNullOrBlank() &&
+                        showArrow = !currentUiState.bestMoveUci.isNullOrBlank() &&
                             (overlaySettings.showArrowsAlways || currentUiState.blunderAlert)
                     )
                 } else {
@@ -342,15 +341,28 @@ class OverlayForegroundService : Service() {
             overlaySettings.flipped = snapshot.detectedFlipped
         }
 
+        // Reset move/FEN anti-repetition history and Stockfish hash when a new game starts on screen
+        if (snapshot.newGameDetected) {
+            evalTracker.reset()
+            lastAnalyzedFen = null
+            lastAnalysis = null
+            withContext(Dispatchers.IO) {
+                runCatching { uciClient?.newGame() }
+            }
+        }
+
         val needsAnalysis = snapshot.stableFrame &&
             (snapshot.positionChanged || snapshot.fen != lastAnalyzedFen)
 
         if (needsAnalysis) {
-            // 2. Every validated half-move: clear the previous best move immediately so it never
-            //    stays frozen, then relaunch a short Stockfish search (`go movetime 200`).
+            // 2. Every validated White or Black move: clear previous recommendation immediately,
+            //    send `position fen ...` and `go movetime 200` to Stockfish, and update HUD/arrow.
             currentUiState = currentUiState.copy(
                 isRecalculating = true,
                 bestMoveUci = null,
+                antiRepetitionApplied = false,
+                repetitionWarning = false,
+                avoidedMoveUci = null,
                 showArrow = false,
                 blunderAlert = false,
                 flipped = snapshot.detectedFlipped,
@@ -371,18 +383,17 @@ class OverlayForegroundService : Service() {
                 depth = 0
             )
 
-            // A newer frame may have arrived while the engine was thinking; the next poll
-            // detects the new FEN (fen != lastAnalyzedFen) and relaunches the analysis.
             lastAnalyzedFen = snapshot.fen
             lastAnalysis = analysis
 
-            // 3. Evaluation bar reading on this move (Stockfish fallback if absent/hidden)
+            // 3. Evaluate with eval_bar_bbox (Stockfish fallback) + MultiPV anti-repetition history
             currentUiState = evalTracker.evaluate(
                 fen = snapshot.fen,
                 analysis = analysis,
                 flipped = snapshot.detectedFlipped,
                 overlayEnabled = overlayEnabled,
-                evalBarReading = barReading
+                evalBarReading = barReading,
+                playedMoveUci = snapshot.lastPlayedMoveUci
             )
             overlayController?.render(currentUiState)
             return
@@ -570,7 +581,7 @@ class OverlayForegroundService : Service() {
 
         private const val CHANNEL_ID = "chess_overlay_10m_channel"
         private const val NOTIFICATION_ID = 1010
-        private const val POLL_INTERVAL_MS = 300L
+        private const val POLL_INTERVAL_MS = 250L
 
         @Volatile
         var isRunningFlag: Boolean = false
