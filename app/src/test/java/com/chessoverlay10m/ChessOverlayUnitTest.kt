@@ -6,12 +6,17 @@ import com.chessoverlay10m.overlay.OverlayEvalTracker
 import com.chessoverlay10m.vision.BoardTracker
 import com.chessoverlay10m.vision.ChessPosition
 import com.chessoverlay10m.vision.ClassificationResult
+import com.chessoverlay10m.vision.EvalBarBbox
+import com.chessoverlay10m.vision.EvalBarReader
+import com.chessoverlay10m.vision.EvalBarReading
+import com.chessoverlay10m.vision.EvalSource
 import com.chessoverlay10m.vision.HeuristicPieceClassifier
 import com.chessoverlay10m.vision.PieceClassifier
 import com.chessoverlay10m.vision.PieceLabel
 import com.chessoverlay10m.vision.SquarePatch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -58,7 +63,7 @@ class ChessOverlayUnitTest {
         return pixels
     }
 
-    private fun renderSynthetic2dBoard(position: ChessPosition): IntArray {
+    private fun renderSynthetic2dBoard(position: ChessPosition, flipped: Boolean = false): IntArray {
         val size = 256
         val cell = size / 8
         val pixels = IntArray(size * size)
@@ -68,9 +73,9 @@ class ChessOverlayUnitTest {
         val blackBody = (0xFF shl 24) or (24 shl 16) or (24 shl 8) or 24
 
         for (row in 0 until 8) {
-            val rank = 7 - row
+            val rank = if (flipped) row else 7 - row
             for (col in 0 until 8) {
-                val file = col
+                val file = if (flipped) 7 - col else col
                 val tileColor = if ((row + col) % 2 == 0) lightTile else darkTile
                 val piece = position.pieceAt(rank * 8 + file)
 
@@ -86,6 +91,25 @@ class ChessOverlayUnitTest {
                         }
                     }
                 }
+            }
+        }
+        return pixels
+    }
+
+    private fun renderVerticalEvalBar(
+        width: Int,
+        height: Int,
+        whiteBottomRatio: Float
+    ): IntArray {
+        val pixels = IntArray(width * height)
+        val blackRows = ((1f - whiteBottomRatio) * height).toInt().coerceIn(0, height)
+        val darkColor = (0xFF shl 24) or (34 shl 16) or (34 shl 8) or 34
+        val lightColor = (0xFF shl 24) or (244 shl 16) or (244 shl 8) or 244
+
+        for (y in 0 until height) {
+            val c = if (y < blackRows) darkColor else lightColor
+            for (x in 0 until width) {
+                pixels[y * width + x] = c
             }
         }
         return pixels
@@ -194,6 +218,7 @@ class ChessOverlayUnitTest {
         val snap2 = tracker.processBoardPixels(frame0, 256, 256, flipped = false)
         assertTrue(snap2.stableFrame)
         assertEquals(ChessPosition.STARTING_FEN, snap2.fen)
+        assertFalse(snap2.detectedFlipped)
 
         // Play 1. e4 (e2 -> e4)
         val e2e4 = pos0.generateLegalMoves().first { it.toUci() == "e2e4" }
@@ -237,6 +262,190 @@ class ChessOverlayUnitTest {
 
         assertTrue(updated.positionChanged)
         assertEquals(pos1.toFen(), updated.fen)
+    }
+
+    @Test
+    fun testRequirement1AutomaticCampDetectionWithoutManualSetting() {
+        // User opens a game as Black (Black pieces on bottom rows 6-7, White on top rows 0-1),
+        // while default manual `flipped` flag is still false.
+        val tracker = BoardTracker(
+            classifier = HeuristicPieceClassifier(),
+            squareDiffThreshold = 10.0f,
+            stabilityPolls = 2
+        )
+
+        val pos0 = ChessPosition.startingPosition()
+        val blackAtBottomStart = renderSynthetic2dBoard(pos0, flipped = true)
+
+        tracker.processBoardPixels(blackAtBottomStart, 256, 256, flipped = false, autoDetectSide = true)
+        val initialSnap = tracker.processBoardPixels(
+            blackAtBottomStart,
+            256,
+            256,
+            flipped = false,
+            autoDetectSide = true
+        )
+
+        assertTrue(initialSnap.stableFrame)
+        assertTrue(initialSnap.detectedFlipped)
+        assertFalse(initialSnap.userPlaysWhite)
+        assertTrue(initialSnap.whiteToMove)
+        assertEquals(ChessPosition.STARTING_FEN, initialSnap.fen)
+
+        // Opponent (White, top of screen) plays 1. e4 -> trait switches to Black ('b')
+        val pos1 = pos0.applyMove(pos0.generateLegalMoves().first { it.toUci() == "e2e4" })
+        val blackAtBottomAfterE4 = renderSynthetic2dBoard(pos1, flipped = true)
+        tracker.processBoardPixels(blackAtBottomAfterE4, 256, 256, flipped = false, autoDetectSide = true)
+        val afterE4Snap = tracker.processBoardPixels(
+            blackAtBottomAfterE4,
+            256,
+            256,
+            flipped = false,
+            autoDetectSide = true
+        )
+
+        assertTrue(afterE4Snap.positionChanged)
+        assertTrue(afterE4Snap.detectedFlipped)
+        assertFalse(afterE4Snap.whiteToMove)
+        assertEquals(pos1.toFen(), afterE4Snap.fen)
+
+        // User starts a new game right after, now playing White (White pieces at bottom)!
+        val whiteAtBottomNewGame = renderSynthetic2dBoard(pos0, flipped = false)
+        tracker.processBoardPixels(whiteAtBottomNewGame, 256, 256, flipped = false, autoDetectSide = true)
+        val switchedGameSnap = tracker.processBoardPixels(
+            whiteAtBottomNewGame,
+            256,
+            256,
+            flipped = false,
+            autoDetectSide = true
+        )
+
+        assertTrue(switchedGameSnap.positionChanged)
+        assertFalse(switchedGameSnap.detectedFlipped)
+        assertTrue(switchedGameSnap.userPlaysWhite)
+        assertTrue(switchedGameSnap.whiteToMove)
+        assertEquals(ChessPosition.STARTING_FEN, switchedGameSnap.fen)
+    }
+
+    @Test
+    fun testRequirement2BestMoveUpdatedOnEveryHalfMove() {
+        val tracker = BoardTracker(
+            classifier = EncodedSquareClassifier(),
+            squareDiffThreshold = 10.0f,
+            stabilityPolls = 2
+        )
+        val evalTracker = OverlayEvalTracker(blunderDropCp = 150, showArrowsAlways = true)
+
+        val plies = listOf(
+            "e2e4" to EngineAnalysis(bestMove = "e7e5", evalCp = -30, depth = 12),
+            "e7e5" to EngineAnalysis(bestMove = "g1f3", evalCp = 35, depth = 12),
+            "g1f3" to EngineAnalysis(bestMove = "b8c6", evalCp = -28, depth = 13),
+            "b8c6" to EngineAnalysis(bestMove = "f1b5", evalCp = 40, depth = 13)
+        )
+
+        var pos = ChessPosition.startingPosition()
+        val startImg = renderEncodedBoard(pos, flipped = false)
+        tracker.processBoardPixels(startImg, 256, 256)
+        val snap0 = tracker.processBoardPixels(startImg, 256, 256)
+        assertTrue(snap0.positionChanged)
+
+        var prevBestMove: String? = "e2e4"
+        var uiState = evalTracker.evaluate(
+            fen = snap0.fen,
+            analysis = EngineAnalysis(bestMove = "e2e4", evalCp = 32, depth = 12),
+            flipped = snap0.detectedFlipped,
+            overlayEnabled = true
+        )
+        assertEquals("e2e4", uiState.bestMoveUci)
+
+        for ((playedUci, nextStockfishReply) in plies) {
+            val legal = pos.generateLegalMoves().first { it.toUci() == playedUci }
+            pos = pos.applyMove(legal)
+            val img = renderEncodedBoard(pos, flipped = false)
+
+            tracker.processBoardPixels(img, 256, 256)
+            val snap = tracker.processBoardPixels(img, 256, 256)
+
+            assertTrue("Expected positionChanged on half-move $playedUci", snap.positionChanged)
+            assertEquals(pos.toFen(), snap.fen)
+
+            uiState = evalTracker.evaluate(
+                fen = snap.fen,
+                analysis = nextStockfishReply,
+                flipped = snap.detectedFlipped,
+                overlayEnabled = true
+            )
+            assertEquals(nextStockfishReply.bestMove, uiState.bestMoveUci)
+            assertNotEquals("Best move must not stay frozen on previous ply", prevBestMove, uiState.bestMoveUci)
+            assertTrue(uiState.showArrow)
+            prevBestMove = uiState.bestMoveUci
+        }
+    }
+
+    @Test
+    fun testRequirement3EvalBarReaderAndStockfishFallback() {
+        val parsedBbox = EvalBarBbox.parse("12, 180, 28, 720")
+        assertNotNull(parsedBbox)
+        assertEquals(12, parsedBbox!!.left)
+        assertEquals(720, parsedBbox.height)
+        assertEquals("12,180,28,720", parsedBbox.serialize())
+
+        val reader = EvalBarReader()
+
+        // 1. Genuine vertical eval bar: 70% White (bottom), 30% Black (top)
+        val bar70Px = renderVerticalEvalBar(width = 24, height = 200, whiteBottomRatio = 0.70f)
+        val reading70 = reader.readFromPixels(bar70Px, 24, 200)
+        assertTrue(reading70.detected)
+        assertEquals(70, reading70.whitePercent)
+        assertTrue(reading70.whiteEvalCp in 180..280)
+
+        // 2. Absent/occluded eval bar (solid dark background) -> NOT_DETECTED
+        val solidDark = IntArray(24 * 200) { (0xFF shl 24) or (30 shl 16) or (34 shl 8) or 42 }
+        val hiddenReading = reader.readFromPixels(solidDark, 24, 200)
+        assertFalse(hiddenReading.detected)
+
+        // 3. Alternating 8-stripe chessboard pattern accidentally inside bbox -> rejected (not bimodal)
+        val striped = IntArray(24 * 200)
+        for (y in 0 until 200) {
+            val band = (y * 8) / 200
+            val c = if (band % 2 == 0) {
+                (0xFF shl 24) or (240 shl 16) or (240 shl 8) or 240
+            } else {
+                (0xFF shl 24) or (30 shl 16) or (30 shl 8) or 30
+            }
+            for (x in 0 until 24) striped[y * 24 + x] = c
+        }
+        assertFalse(reader.readFromPixels(striped, 24, 200).detected)
+
+        // 4. OverlayEvalTracker uses eval bar when detected, and flips sign when user plays Black
+        val evalTracker = OverlayEvalTracker(blunderDropCp = 150, showArrowsAlways = true)
+        val sfAnalysis = EngineAnalysis(bestMove = "e7e5", evalCp = -45, depth = 13)
+        val blackTurnFen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+
+        val withBarForBlack = evalTracker.evaluate(
+            fen = blackTurnFen,
+            analysis = sfAnalysis,
+            flipped = true,
+            overlayEnabled = true,
+            evalBarReading = reading70
+        )
+        assertEquals(EvalSource.EVAL_BAR, withBarForBlack.evalSource)
+        assertEquals(70, withBarForBlack.evalBarWhitePercent)
+        assertTrue(withBarForBlack.evalText.startsWith("-")) // White +2.30 -> Black user -2.30
+        assertEquals("e7e5", withBarForBlack.bestMoveUci)
+
+        // 5. Automatic fallback to Stockfish when bar is absent/hidden
+        val withFallback = evalTracker.evaluate(
+            fen = blackTurnFen,
+            analysis = sfAnalysis,
+            flipped = true,
+            overlayEnabled = true,
+            evalBarReading = EvalBarReading.NOT_DETECTED
+        )
+        assertEquals(EvalSource.STOCKFISH, withFallback.evalSource)
+        assertNull(withFallback.evalBarWhitePercent)
+        assertEquals("-0.45", withFallback.evalText)
+        assertEquals("e7e5", withFallback.bestMoveUci)
     }
 
     @Test
